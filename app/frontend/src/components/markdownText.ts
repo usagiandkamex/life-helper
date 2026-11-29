@@ -12,7 +12,6 @@ type Marker = {
   value: '**' | '＊＊'
   start: number
   end: number
-  escaped?: boolean
 }
 
 function findMarkers(value: string): Marker[] {
@@ -34,64 +33,93 @@ function findMarkers(value: string): Marker[] {
   return markers
 }
 
-function transformTextNode(node: MarkdownNode, source: string): MarkdownNode[] {
+function isEscaped(source: string, offset: number): boolean {
+  let backslashes = 0
+  for (let cursor = offset - 1; cursor >= 0 && source[cursor] === '\\'; cursor--) {
+    backslashes++
+  }
+  return backslashes % 2 === 1
+}
+
+function sourceOffsetToTextOffset(raw: string, offset: number): number {
+  let textOffset = 0
+  for (let index = 0; index < offset; index++) {
+    if (
+      raw[index] === '\\' &&
+      index + 1 < offset &&
+      /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/.test(raw[index + 1])
+    ) {
+      index++
+      textOffset++
+    } else if (raw[index] === '&') {
+      const entityEnd = raw.indexOf(';', index + 1)
+      if (entityEnd !== -1 && entityEnd < offset) {
+        index = entityEnd
+        textOffset++
+      } else {
+        textOffset++
+      }
+    } else {
+      textOffset += raw.codePointAt(index)! > 0xffff ? 2 : 1
+      if (raw.codePointAt(index)! > 0xffff) index++
+    }
+  }
+  return textOffset
+}
+
+function splitTextNode(node: MarkdownNode, source: string): MarkdownNode[] {
   if (!node.value) return [node]
 
   const { start, end } = node.position ?? {}
   if (start?.offset === undefined || end?.offset === undefined) return [node]
 
-  const startOffset = start.offset
-  const rawMarkers = findMarkers(source.slice(startOffset, end.offset))
-  const markers = findMarkers(node.value)
-  if (
-    markers.length !== rawMarkers.length ||
-    markers.some((marker, index) => marker.value !== rawMarkers[index].value)
-  ) {
-    return [node]
-  }
+  const raw = source.slice(start.offset, end.offset)
+  const markers = findMarkers(raw)
+    .filter((marker) => !isEscaped(source, start.offset! + marker.start))
+    .map((marker) => {
+      const textOffset = sourceOffsetToTextOffset(raw, marker.start)
+      return { ...marker, start: textOffset, end: textOffset + marker.value.length }
+    })
+    .filter((marker) => node.value!.startsWith(marker.value, marker.start))
 
-  markers.forEach((marker, index) => {
-    const rawStart = rawMarkers[index].start
-    let backslashes = 0
-    for (let cursor = rawStart - 1; cursor >= 0 && source[startOffset + cursor] === '\\'; cursor--) {
-      backslashes++
-    }
-    marker.escaped = backslashes % 2 === 1
-  })
+  if (!markers.length) return [node]
 
   const nodes: MarkdownNode[] = []
   let position = 0
-  for (let index = 0; index < markers.length; ) {
-    const opener = markers[index]
-    if (opener.escaped) {
-      index++
+  for (const marker of markers) {
+    if (marker.start < position) continue
+    if (marker.start > position) nodes.push({ type: 'text', value: node.value.slice(position, marker.start) })
+    nodes.push({ type: 'boldMarker', value: marker.value })
+    position = marker.end
+  }
+  if (position < node.value.length) nodes.push({ type: 'text', value: node.value.slice(position) })
+  return nodes
+}
+
+function pairMarkers(children: MarkdownNode[]): MarkdownNode[] {
+  const nodes: MarkdownNode[] = []
+  for (let index = 0; index < children.length; index++) {
+    const opener = children[index]
+    if (opener.type !== 'boldMarker') {
+      nodes.push(opener)
       continue
     }
 
-    const closerIndex = markers.findIndex(
-      (marker, candidate) =>
-        candidate > index &&
-        !marker.escaped &&
-        marker.value === opener.value &&
-        marker.start > opener.end,
+    const closerIndex = children.findIndex(
+      (child, candidate) =>
+        candidate > index && child.type === 'boldMarker' && child.value === opener.value,
     )
     if (closerIndex === -1) {
-      index++
+      nodes.push({ type: 'text', value: opener.value })
       continue
     }
 
-    const closer = markers[closerIndex]
-    if (opener.start > position) nodes.push({ type: 'text', value: node.value.slice(position, opener.start) })
     nodes.push({
       type: 'strong',
-      children: [{ type: 'text', value: node.value.slice(opener.end, closer.start) }],
+      children: pairMarkers(children.slice(index + 1, closerIndex)),
     })
-    position = closer.end
-    index = closerIndex + 1
+    index = closerIndex
   }
-
-  if (!nodes.length) return [node]
-  if (position < node.value.length) nodes.push({ type: 'text', value: node.value.slice(position) })
   return nodes
 }
 
@@ -103,10 +131,11 @@ export function remarkBoldMarkers() {
     const visit = (node: MarkdownNode) => {
       if (!node.children) return
       node.children = node.children.flatMap((child) => {
-        if (child.type === 'text') return transformTextNode(child, source)
+        if (child.type === 'text') return splitTextNode(child, source)
         visit(child)
         return child
       })
+      node.children = pairMarkers(node.children)
     }
 
     visit(tree)
