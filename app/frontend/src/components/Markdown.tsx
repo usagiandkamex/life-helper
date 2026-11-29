@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { normalizeFullWidthBoldMarkers } from './markdownText'
+import { remarkBoldMarkers } from './markdownText'
 
 // Answers often end with something to copy (a command, a snippet), so every code block gets a copy button.
 function CodeBlock({ children }: { children?: ReactNode }) {
@@ -33,12 +33,10 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 
 // react-markdown does not render raw HTML by default, which keeps model output and file contents inert.
 export function Markdown({ text }: { text: string }) {
-  const markdown = useMemo(() => normalizeFullWidthBoldMarkers(text), [text])
-
   return (
     <div className="markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkBoldMarkers]}
         components={{
           a: ({ href, children }) => (
             <a href={href} target="_blank" rel="noopener noreferrer nofollow">
@@ -55,7 +53,7 @@ export function Markdown({ text }: { text: string }) {
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
         }}
       >
-        {markdown}
+        {text}
       </ReactMarkdown>
     </div>
   )
