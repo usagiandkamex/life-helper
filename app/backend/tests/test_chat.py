@@ -12,6 +12,8 @@ from copilot.session_events import (
     AssistantMessageDeltaData,
     SessionErrorData,
     SessionIdleData,
+    ToolExecutionCompleteData,
+    ToolExecutionCompleteResult,
     ToolExecutionStartData,
     UserMessageData,
 )
@@ -372,9 +374,11 @@ class FakeClient:
         self.created: list[str] = []
         self.resumed: list[str] = []
         self.deleted: list[str] = []
+        self.options: list[dict] = []
 
     async def create_session(self, session_id, **options):
         self.created.append(session_id)
+        self.options.append(options)
         (self.base_dir / "session-state" / session_id).mkdir(parents=True, exist_ok=True)
         return FakeSession()
 
@@ -382,6 +386,7 @@ class FakeClient:
         if self.fail_resume:
             raise RuntimeError("corrupted")
         self.resumed.append(session_id)
+        self.options.append(options)
         return FakeSession()
 
     async def delete_session(self, session_id):
@@ -409,6 +414,7 @@ async def test_manager_resume_only_when_state_exists_and_delete_is_verified(ctx,
     # No stored state: resume=True falls back to creating the session.
     await manager.open_session("c1", model="auto", resume=True)
     assert fake_client.created == ["c1"] and fake_client.resumed == []
+    assert callable(fake_client.options[0]["on_user_input_request"])
     await manager.close_session("c1")
     # Stored state exists: resume is used.
     await manager.open_session("c1", model="auto", resume=True)
@@ -1195,6 +1201,55 @@ def test_message_times_come_from_the_session_events(client, ctx):
     assert map_event(delta, masker) == {"type": "delta", "text": "回"}
 
 
+@pytest.mark.parametrize(
+    ("success", "content", "answer"),
+    [
+        (True, '{"answer":"2026 secret"}', "2026 ***"),
+        (True, "2026", "2026"),
+        (True, '{"answer":{"year":2026}}', '{"year": 2026}'),
+        (True, '{"answer":"","wasFreeform":true}', None),
+        (True, '{"answer":"  "}', None),
+        (True, '{"answer":2026}', None),
+        (True, "", None),
+        (True, None, None),
+        (False, "User input timed out", None),
+    ],
+)
+def test_history_only_restores_answered_ask_user_questions(success, content, answer):
+    from life_helper.copilot_integration.events import history_from_events
+    from life_helper.security import SecretMasker
+
+    completed = ToolExecutionCompleteData(
+        tool_call_id="ask-1",
+        success=success,
+        result=ToolExecutionCompleteResult(content=content) if content is not None else None,
+    )
+    events = [
+        SimpleNamespace(
+            data=ToolExecutionStartData(
+                tool_call_id="ask-1",
+                tool_name="ask_user",
+                arguments={"question": "Which year?", "choices": ["2025", "2026"], "allowFreeform": False},
+            )
+        ),
+        SimpleNamespace(data=completed),
+    ]
+
+    history = history_from_events(events, SecretMasker(["secret"]), "conversation-id")
+    if answer is None:
+        assert history == []
+        return
+    assert history == [
+        {
+            "role": "input",
+            "question": "Which year?",
+            "choices": ["2025", "2026"],
+            "allow_freeform": False,
+            "answer": answer,
+        }
+    ]
+
+
 async def test_model_list_reports_vision_support(ctx, tmp_path):
     from copilot.client import ModelCapabilities, ModelInfo, ModelLimits, ModelSupports
 
@@ -1609,3 +1664,236 @@ async def test_stopping_turn_takes_no_more_messages(ctx):
     [chunk async for chunk in ctx.turns.stream(turn)]
     assert session.prompts == []  # 中断 came before the session was open: nothing was sent
     assert turn.events[-1] == {"type": "end", "unsent": [{"id": waiting.id, "text": "あとで聞くこと"}]}
+
+
+async def test_ask_user_request_waits_for_a_valid_chat_answer(ctx):
+    from life_helper.security import SecretMasker
+
+    class WaitingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def answer(self, prompt):
+            await self.gate.wait()
+            await super().answer(prompt)
+
+    session = WaitingSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+    ctx.turns.masker = SecretMasker(["hidden-token"])
+    question = "q" * 995 + "hidden-token"
+    first_choice = "x" * 197 + "hidden-token first"
+    second_choice = "x" * 197 + "hidden-token second"
+    request = asyncio.create_task(
+        ctx.turns.request_user_input(
+            conversation_id,
+            {"question": question, "choices": [first_choice, second_choice], "allowFreeform": False},
+        )
+    )
+    for _ in range(20):
+        if turn.user_inputs:
+            break
+        await asyncio.sleep(0)
+    pending = next(iter(turn.user_inputs.values()))
+    assert turn.events[-1] == {
+        "type": "input_request",
+        "id": pending.id,
+        "question": "q" * 995 + "***",
+        "choices": ["x" * 197 + "***", "x" * 197 + "***"],
+        "allow_freeform": False,
+    }
+    assert pending.choices == [first_choice, second_choice]
+    assert "hidden-token" not in json.dumps(turn.events[-1])
+
+    from life_helper.copilot_integration.turns import UserInputInvalidError
+
+    with pytest.raises(UserInputInvalidError):
+        ctx.turns.resolve_user_input(turn.id, pending.id, "前年度", False)
+    ctx.turns.resolve_user_input(turn.id, pending.id, "", False, choice_index=1)
+    assert await request == {"answer": second_choice, "wasFreeform": False}
+    assert turn.events[-1] == {
+        "type": "input_result",
+        "id": pending.id,
+        "status": "answered",
+        "answer": "x" * 197 + "*** second",
+    }
+
+    session.gate.set()
+    await turn.task
+
+
+async def test_aborting_turn_releases_pending_user_input(ctx):
+    class WaitingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def answer(self, prompt):
+            await self.gate.wait()
+            await super().answer(prompt)
+
+        async def abort(self):
+            self.gate.set()
+            await super().abort()
+
+    session = WaitingSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+    request = asyncio.create_task(ctx.turns.request_user_input(conversation_id, {"question": "確認しますか？"}))
+    for _ in range(20):
+        if turn.user_inputs:
+            break
+        await asyncio.sleep(0)
+    pending = next(iter(turn.user_inputs.values()))
+
+    assert await ctx.turns.abort(turn.id)
+    assert await request == {"answer": "", "wasFreeform": True}
+    await turn.task
+    assert turn.events[-1] == {"type": "end"}
+    assert {"type": "input_result", "id": pending.id, "status": "cancelled"} in turn.events
+
+
+async def test_cancelled_user_input_request_is_settled_before_removal(ctx):
+    class WaitingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def answer(self, prompt):
+            await self.gate.wait()
+            await super().answer(prompt)
+
+        async def abort(self):
+            self.gate.set()
+            await super().abort()
+
+    session = WaitingSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+    request = asyncio.create_task(ctx.turns.request_user_input(conversation_id, {"question": "確認しますか？"}))
+    for _ in range(20):
+        if turn.user_inputs:
+            break
+        await asyncio.sleep(0)
+    pending = next(iter(turn.user_inputs.values()))
+
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+    assert pending.future.done()
+    assert pending.status == "cancelled"
+    assert pending.id not in turn.user_inputs
+    assert {"type": "input_result", "id": pending.id, "status": "cancelled"} in turn.events
+    assert await ctx.turns.abort(turn.id)
+    await turn.task
+
+
+async def test_user_input_timeout_returns_answer_received_at_deadline(ctx, monkeypatch):
+    from life_helper.copilot_integration import turns
+
+    class WaitingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def answer(self, prompt):
+            await self.gate.wait()
+            await super().answer(prompt)
+
+    session = WaitingSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+
+    class AsyncioProxy:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def wait_for(self, awaitable, timeout):
+            pending = next(iter(turn.user_inputs.values()))
+            ctx.turns.resolve_user_input(turn.id, pending.id, "2026 年度", True)
+            raise TimeoutError
+
+    monkeypatch.setattr(turns, "asyncio", AsyncioProxy())
+    assert await ctx.turns.request_user_input(conversation_id, {"question": "何年度ですか？"}) == {
+        "answer": "2026 年度",
+        "wasFreeform": True,
+    }
+    monkeypatch.undo()
+
+    session.gate.set()
+    await turn.task
+
+
+async def test_user_input_endpoint_validates_and_resolves_answers(ctx):
+    from fastapi import HTTPException
+
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import UserInputBody, answer_user_input
+    from life_helper.copilot_integration.turns import PendingUserInput, Turn
+
+    init_core(ctx)
+    init_chat(ctx)
+    turn = Turn(id="turn-id", conversation_id="conversation-id")
+    pending = PendingUserInput(
+        id="input-id",
+        question="質問",
+        choices=["選択肢 1", "選択肢 2"],
+        allow_freeform=False,
+        future=asyncio.get_running_loop().create_future(),
+    )
+    turn.user_inputs[pending.id] = pending
+    ctx.turns._turns[turn.id] = turn
+
+    with pytest.raises(HTTPException) as error:
+        await answer_user_input(turn.id, pending.id, UserInputBody(answer="別の回答"), user=None, ctx=ctx)
+    assert error.value.status_code == 422
+    assert not pending.future.done()
+
+    result = await answer_user_input(turn.id, pending.id, UserInputBody(answer="", choice_index=1), user=None, ctx=ctx)
+    assert result == {"ok": True}
+    assert pending.future.result() == {"answer": "選択肢 2", "wasFreeform": False}
+    assert turn.events[-1] == {
+        "type": "input_result",
+        "id": pending.id,
+        "status": "answered",
+        "answer": "選択肢 2",
+    }
+
+    with pytest.raises(HTTPException) as error:
+        await answer_user_input(turn.id, pending.id, UserInputBody(answer="", choice_index=1), user=None, ctx=ctx)
+    assert error.value.status_code == 409
+
+
+@pytest.mark.parametrize(("answer", "sensitive"), [("2026 年度", False), ("口座番号: 1234567", True)])
+async def test_user_input_endpoint_requires_confirmation_for_sensitive_freeform_answers(ctx, answer, sensitive):
+    from fastapi import HTTPException
+
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import UserInputBody, answer_user_input
+    from life_helper.copilot_integration.turns import PendingUserInput, Turn
+
+    init_core(ctx)
+    init_chat(ctx)
+    turn = Turn(id="turn-id", conversation_id="conversation-id")
+    pending = PendingUserInput(
+        id="input-id",
+        question="質問",
+        choices=[],
+        allow_freeform=True,
+        future=asyncio.get_running_loop().create_future(),
+    )
+    turn.user_inputs[pending.id] = pending
+    ctx.turns._turns[turn.id] = turn
+    body = UserInputBody(answer=answer, freeform=True)
+
+    if sensitive:
+        with pytest.raises(HTTPException) as error:
+            await answer_user_input(turn.id, pending.id, body, user=None, ctx=ctx)
+        assert error.value.status_code == 422
+        assert error.value.detail["code"] == "sensitive_data"
+        assert error.value.detail["kinds"] == ["bank_account"]
+        assert answer not in error.value.detail["message"]
+        assert not pending.future.done() and pending.status == "pending"
+        assert turn.events == []
+        body.confirm_sensitive = True
+
+    assert await answer_user_input(turn.id, pending.id, body, user=None, ctx=ctx) == {"ok": True}
+    assert pending.future.result() == {"answer": answer, "wasFreeform": True}

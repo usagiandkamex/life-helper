@@ -27,7 +27,14 @@ from copilot.session_events import SessionErrorData, SessionIdleData, SessionMod
 from ..security import SecretMasker
 from .attachments import ATTACHMENT_ONLY_PROMPT, PreparedAttachments
 from .conversations import ConversationStore
-from .events import map_event, posted_now, subagent_event
+from .events import (
+    USER_INPUT_CHOICE_LIMIT,
+    USER_INPUT_MAX_CHOICES,
+    USER_INPUT_QUESTION_LIMIT,
+    map_event,
+    posted_now,
+    subagent_event,
+)
 from .manager import ActiveSession, CopilotManager, NoTokenError, SessionStateError
 from .policy import Approval, WriteScope
 
@@ -37,6 +44,7 @@ HEARTBEAT_SECONDS = 15
 TURN_RETENTION_SECONDS = 15 * 60
 MAX_EVENTS_PER_TURN = 20_000
 APPROVAL_TIMEOUT_SECONDS = 10 * 60
+USER_INPUT_TIMEOUT_SECONDS = 10 * 60
 APPROVAL_DECISIONS = ("approve", "approve_all", "reject")
 APPROVAL_REASONS = {
     "rejected": "利用者が書き込みを却下しました",
@@ -68,12 +76,34 @@ class ApprovalResolvedError(RuntimeError):
     pass
 
 
+class UserInputNotFoundError(LookupError):
+    pass
+
+
+class UserInputResolvedError(RuntimeError):
+    pass
+
+
+class UserInputInvalidError(ValueError):
+    pass
+
+
 @dataclass
 class PendingApproval:
     id: str
     path: str
     future: asyncio.Future
     status: str = "pending"  # pending → approved / rejected / expired / cancelled
+
+
+@dataclass
+class PendingUserInput:
+    id: str
+    question: str
+    choices: list[str]
+    allow_freeform: bool
+    future: asyncio.Future
+    status: str = "pending"
 
 
 @dataclass
@@ -125,6 +155,7 @@ class Turn:
     active: ActiveSession | None = None
     task: asyncio.Task | None = None
     approvals: dict[str, PendingApproval] = field(default_factory=dict)
+    user_inputs: dict[str, PendingUserInput] = field(default_factory=dict)
     # "この回答中はすべて承認": the remaining writes of this turn are approved without a card.
     approve_all: bool = False
     follow_ups: list[FollowUp] = field(default_factory=list)
@@ -255,6 +286,95 @@ class TurnManager:
         self._emit(turn, {"type": "unqueued", "id": message.id})
         return True
 
+    async def request_user_input(self, conversation_id: str, request: dict) -> dict:
+        """Pauses the SDK's ask_user tool until the chat answers or the request expires."""
+        turn = self.answering(conversation_id)
+        if turn is None:
+            return {"answer": "", "wasFreeform": True}
+        question = self.masker.mask_text(str(request.get("question") or "追加の情報を教えてください"))[
+            :USER_INPUT_QUESTION_LIMIT
+        ]
+        choices = request.get("choices")
+        choices = (
+            [choice for choice in choices if isinstance(choice, str) and choice.strip()][:USER_INPUT_MAX_CHOICES]
+            if isinstance(choices, list)
+            else []
+        )
+        allow_freeform = request.get("allowFreeform") is not False or not choices
+        pending = PendingUserInput(
+            id=uuid.uuid4().hex,
+            question=question,
+            choices=choices,
+            allow_freeform=allow_freeform,
+            future=asyncio.get_running_loop().create_future(),
+        )
+        turn.user_inputs[pending.id] = pending
+        self._emit(
+            turn,
+            {
+                "type": "input_request",
+                "id": pending.id,
+                "question": pending.question,
+                "choices": [self.masker.mask_text(choice)[:USER_INPUT_CHOICE_LIMIT] for choice in pending.choices],
+                "allow_freeform": pending.allow_freeform,
+            },
+        )
+        try:
+            return await asyncio.wait_for(asyncio.shield(pending.future), USER_INPUT_TIMEOUT_SECONDS)
+        except TimeoutError:
+            self._settle_user_input(turn, pending, "expired", "")
+            return pending.future.result()
+        except asyncio.CancelledError:
+            self._settle_user_input(turn, pending, "cancelled", "")
+            raise
+        finally:
+            turn.user_inputs.pop(pending.id, None)
+
+    def resolve_user_input(
+        self, turn_id: str, input_id: str, answer: str, was_freeform: bool, choice_index: int | None = None
+    ) -> None:
+        turn = self._turns.get(turn_id)
+        pending = turn.user_inputs.get(input_id) if turn is not None else None
+        if turn is None or pending is None:
+            raise UserInputNotFoundError(input_id)
+        if pending.status != "pending" or turn.stopping:
+            raise UserInputResolvedError(input_id)
+        if was_freeform:
+            if not answer.strip():
+                raise UserInputInvalidError("回答を入力してください")
+            if choice_index is not None or not pending.allow_freeform:
+                raise UserInputInvalidError("自由入力は選べません")
+        elif choice_index is not None:
+            if choice_index < 0 or choice_index >= len(pending.choices):
+                raise UserInputInvalidError("選択肢から回答を選んでください")
+            answer = pending.choices[choice_index]
+        else:
+            if not answer.strip():
+                raise UserInputInvalidError("回答を入力してください")
+            if answer not in pending.choices:
+                raise UserInputInvalidError("選択肢から回答を選んでください")
+        self._settle_user_input(turn, pending, "answered", answer, was_freeform)
+
+    def _settle_user_input(
+        self, turn: Turn, pending: PendingUserInput, status: str, answer: str, was_freeform: bool = True
+    ) -> None:
+        if pending.status != "pending":
+            return
+        pending.status = status
+        event = {"type": "input_result", "id": pending.id, "status": status}
+        if status == "answered":
+            event["answer"] = self.masker.mask_text(answer)
+        self._emit(turn, event)
+        if not pending.future.done():
+            result = {"answer": answer, "wasFreeform": was_freeform}
+            if status != "answered":
+                result = {"answer": "", "wasFreeform": True}
+            pending.future.set_result(result)
+
+    def _cancel_user_inputs(self, turn: Turn) -> None:
+        for pending in list(turn.user_inputs.values()):
+            self._settle_user_input(turn, pending, "cancelled", "")
+
     def unsent(self, conversation_id: str) -> list[dict]:
         """What the conversation's last turn returned as unsent, while that turn is kept."""
         finished = [t for t in self._turns.values() if t.conversation_id == conversation_id and t.done]
@@ -350,6 +470,7 @@ class TurnManager:
             # cards before "end" so every card receives its result on the stream. Nothing is sent any more either:
             # what Copilot has not read goes back to the user.
             turn.stopping = True
+            self._cancel_user_inputs(turn)
             turn.unsent = [self._unsent(m) for m in turn.follow_ups if m.unsent]
             for message in turn.follow_ups:
                 message.request = {}  # nothing is sent any more: the finished turn keeps no attached files
@@ -529,6 +650,7 @@ class TurnManager:
     async def _abort_quietly(self, turn: Turn) -> None:
         # First of all: an already approved write may be waiting for the write lock and must not save any more.
         turn.stopping = True
+        self._cancel_user_inputs(turn)
         self._cancel_approvals(turn)
         if turn.active is not None:
             try:

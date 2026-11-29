@@ -28,6 +28,9 @@ from .attachments import attached_files
 ARG_PREVIEW_LIMIT = 600
 RESULT_PREVIEW_LIMIT = 1200
 SCREENSHOT_ID = re.compile(r"[0-9a-f]{32}")
+USER_INPUT_QUESTION_LIMIT = 1000
+USER_INPUT_CHOICE_LIMIT = 200
+USER_INPUT_MAX_CHOICES = 20
 
 
 def _preview(value: Any, limit: int, masker: SecretMasker) -> str:
@@ -174,8 +177,9 @@ def map_event(event: Any, masker: SecretMasker) -> dict | None:
 
 
 def history_from_events(events: list[Any], masker: SecretMasker, conversation_id: str) -> list[dict]:
-    """Rebuilds a readable transcript (user/assistant messages and tool calls) from stored session events."""
+    """Rebuilds a readable transcript (user/assistant messages, tool calls and clarifications) from session events."""
     messages: list[dict] = []
+    user_inputs: dict[str, dict] = {}
     for event in events:
         data = getattr(event, "data", None)
         # A sub-agent's prompt and report are not the conversation: only its tool calls are shown, like live.
@@ -209,6 +213,28 @@ def history_from_events(events: list[Any], masker: SecretMasker, conversation_id
             case AssistantMessageData() if not sub and not data.parent_tool_call_id and data.content:
                 messages.append({"role": "assistant", "content": masker.mask_text(data.content), **posted_at(event)})
             case ToolExecutionStartData():
+                if data.tool_name == "ask_user":
+                    request = _as_dict(data.arguments) or {}
+                    question = masker.mask_text(str(request.get("question") or "追加の情報を教えてください"))[
+                        :USER_INPUT_QUESTION_LIMIT
+                    ]
+                    raw_choices = request.get("choices")
+                    choices = (
+                        [
+                            masker.mask_text(choice)[:USER_INPUT_CHOICE_LIMIT]
+                            for choice in raw_choices
+                            if isinstance(choice, str) and choice.strip()
+                        ][:USER_INPUT_MAX_CHOICES]
+                        if isinstance(raw_choices, list)
+                        else []
+                    )
+                    user_inputs[data.tool_call_id] = {
+                        "role": "input",
+                        "question": question,
+                        "choices": choices,
+                        "allow_freeform": request.get("allowFreeform") is not False or not choices,
+                    }
+                    continue
                 call = {
                     "role": "tool",
                     "name": data.tool_name,
@@ -217,4 +243,15 @@ def history_from_events(events: list[Any], masker: SecretMasker, conversation_id
                 if sub:
                     call["subagent"] = True
                 messages.append(call)
+            case ToolExecutionCompleteData() if data.tool_call_id in user_inputs:
+                request = user_inputs.pop(data.tool_call_id)
+                if not data.success:
+                    continue
+                result = getattr(data.result, "content", None) if data.result is not None else None
+                parsed = _as_dict(result)
+                answer = parsed.get("answer") if parsed is not None else result
+                if isinstance(answer, (dict, list)):
+                    answer = json.dumps(answer, ensure_ascii=False, default=str)
+                if isinstance(answer, str) and answer.strip():
+                    messages.append(request | {"answer": masker.mask_text(answer)})
     return messages

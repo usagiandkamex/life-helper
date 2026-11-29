@@ -34,6 +34,8 @@ export type TurnEvent =
   | { type: 'file_write'; path: string; diff: string; approval_id?: string | null }
   | { type: 'approval_request'; id: string; path: string; diff: string }
   | { type: 'approval_result'; id: string; status: Exclude<ApprovalStatus, 'pending'> }
+  | { type: 'input_request'; id: string; question: string; choices: string[]; allow_freeform: boolean }
+  | { type: 'input_result'; id: string; status: 'answered' | 'cancelled' | 'expired'; answer?: string }
   | { type: 'error'; message: string; code?: string }
   | { type: 'usage'; model: string }
   | { type: 'follow_up' }
@@ -58,6 +60,7 @@ export type HistoryMessage =
   | { role: 'user'; content: string; attachments?: AttachmentInfo[]; at?: string }
   | { role: 'assistant'; content: string; at?: string }
   | { role: 'tool'; name: string; args: string; subagent?: boolean }
+  | { role: 'input'; question: string; choices: string[]; allow_freeform: boolean; answer: string }
 
 export type FileEntry = { path: string; size: number; modified: string; writable: boolean }
 

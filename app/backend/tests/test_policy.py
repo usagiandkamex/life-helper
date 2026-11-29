@@ -156,10 +156,12 @@ def test_available_builtins_exclude_writers():
 
     assert not {"create", "edit", "apply_patch", "str_replace_editor", "bash", "powershell"} & set(ALLOWED_BUILTINS)
     chat = [f"builtin:{t}" for t in ALLOWED_BUILTINS] + ["custom:*"]
-    assert available_toolset(True, True).to_list() == chat
-    # Without the research agent enabled, task is not offered; skill needs skills present.
-    assert available_toolset(True).to_list() == [t for t in chat if t != "builtin:task"]
-    assert available_toolset(False).to_list() == [t for t in chat if t not in ("builtin:task", "builtin:skill")]
+    assert available_toolset(True, True, allow_user_input=True).to_list() == chat
+    # Without the research agent or interactive chat, task and ask_user are not offered.
+    assert available_toolset(True).to_list() == [t for t in chat if t not in ("builtin:task", "builtin:ask_user")]
+    assert available_toolset(False).to_list() == [
+        t for t in chat if t not in ("builtin:task", "builtin:skill", "builtin:ask_user")
+    ]
 
 
 async def test_task_tool_only_starts_the_research_agent(policy):
@@ -317,6 +319,12 @@ async def test_pre_tool_use_rejects_unknown_tools_and_bad_urls(policy):
     assert await policy.pre_tool_use({"toolName": "calculate", "toolArgs": {"expression": "1+1"}}, {}) is None
 
 
+async def test_automation_cannot_ask_user(policy):
+    policy.allow_user_input = False
+    result = await policy.pre_tool_use({"toolName": "ask_user", "toolArgs": {}}, {})
+    assert result["permissionDecision"] == "deny"
+
+
 async def test_pre_tool_use_web_fetch_checks_dns(policy, fake_dns):
     fake_dns["rebind.example.com"] = ["93.184.215.14", "127.0.0.1"]
     fake_dns["missing.example.com"] = []
@@ -356,9 +364,11 @@ def test_system_message_contains_kb_profile_and_rules(kb):
     assert "承認" in chat and "繰り返さない" in chat
     # A message sent while the chat answers must not replace the original request (issue #46).
     assert "両方に対応" in chat
+    assert "ask_user" in chat and "大きく変わり" in chat
     auto = build_system_message(kb, automation=True, allow_write=False, approval=True)
     assert "report_result" in auto and "読み取り専用" in auto
     assert "両方に対応" not in auto
+    assert "ask_user" not in auto
     # The result is read later in the run history, so the rules say how to write it (issue #41).
     assert "実行履歴" in auto and "Markdown" in auto and "表" in auto
     # The rules give the same limit as report_result checks (issue #68).
@@ -454,6 +464,7 @@ def test_chat_sessions_require_approval_but_automations_do_not(ctx):
 
     chat_specs, chat_policy = CopilotManager(ctx, ctx.settings.copilot_chat_dir).build_session_tools(allow_write=True)
     assert chat_policy.require_approval
+    assert chat_policy.allow_user_input
     names = {s.tool.name for s in chat_specs}
     assert {"write_knowledge_file", "edit_knowledge_file"} <= names
     assert {"write_knowledge_file", "edit_knowledge_file"} <= chat_policy.write_custom_tools
@@ -462,6 +473,7 @@ def test_chat_sessions_require_approval_but_automations_do_not(ctx):
         allow_write=False
     )
     assert not auto_policy.require_approval and not auto_policy.allow_write
+    assert not auto_policy.allow_user_input
     # Chat and automation alike may run the read-only research sub-agent (``task``).
     assert chat_policy.allow_subagents and auto_policy.allow_subagents
 
@@ -478,12 +490,14 @@ def test_chat_and_automation_sessions_get_the_research_agent(ctx):
     # The sub-agents' own tokens stay out of the answer; their tool calls still arrive.
     assert chat["include_sub_agent_streaming_events"] is False
     assert "builtin:task" in chat["available_tools"].to_list()
+    assert "builtin:ask_user" in chat["available_tools"].to_list()
 
     # Automations run the same read-only research agent; the runner waits for its own agent's idle.
     auto = options(CopilotManager(ctx, ctx.settings.copilot_automation_dir, automation=True), False)
     assert [a["name"] for a in auto["custom_agents"]] == ["researcher"]
     assert auto["include_sub_agent_streaming_events"] is False
     assert "builtin:task" in auto["available_tools"].to_list()
+    assert "builtin:ask_user" not in auto["available_tools"].to_list()
 
 
 def test_connector_filter(ctx, settings):
