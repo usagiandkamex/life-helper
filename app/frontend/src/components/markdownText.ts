@@ -49,11 +49,11 @@ function decodeCharacterReference(
   start: number,
   offset: number,
 ): { end: number; value: string } | undefined {
-  const match = /^&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/.exec(raw.slice(start, offset))
+  const match = /^&(#(?:x|X)[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/.exec(raw.slice(start, offset))
   if (!match) return
 
   const reference = match[1]
-  const value = reference.startsWith('#x')
+  const value = reference.startsWith('#x') || reference.startsWith('#X')
     ? decodeNumericCharacterReference(reference.slice(2), 16)
     : reference.startsWith('#')
       ? decodeNumericCharacterReference(reference.slice(1), 10)
