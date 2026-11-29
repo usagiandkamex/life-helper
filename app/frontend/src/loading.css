@@ -4,7 +4,7 @@ body { margin: 0; }
   place-items: center;
   min-height: 100vh;
   min-height: 100dvh;
-  background: var(--bg, #f7f9fc);
+  background: var(--bg, #f5f8f3);
   font-family: system-ui, sans-serif;
 }
 .loading-indicator {
@@ -13,7 +13,7 @@ body { margin: 0; }
   justify-content: center;
   gap: 0.75rem;
   margin: 0.75rem 0;
-  color: var(--muted, #44474e);
+  color: var(--muted, #4b5c4d);
   font-size: 0.875rem;
   line-height: 1.5;
 }
@@ -22,8 +22,8 @@ body { margin: 0; }
   height: 1.5rem;
   box-sizing: border-box;
   flex: none;
-  border: 3px solid var(--border, #c8cad3);
-  border-top-color: var(--primary, #0b57d0);
+  border: 3px solid var(--border, #d0dbd0);
+  border-top-color: var(--primary, #456b4a);
   border-radius: 50%;
   animation: loading-spin 0.8s linear infinite;
 }
