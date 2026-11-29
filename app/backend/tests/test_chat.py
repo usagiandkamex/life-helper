@@ -1786,6 +1786,41 @@ async def test_cancelled_user_input_request_is_settled_before_removal(ctx):
     await turn.task
 
 
+async def test_user_input_timeout_returns_answer_received_at_deadline(ctx, monkeypatch):
+    from life_helper.copilot_integration import turns
+
+    class WaitingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def answer(self, prompt):
+            await self.gate.wait()
+            await super().answer(prompt)
+
+    session = WaitingSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+
+    class AsyncioProxy:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def wait_for(self, awaitable, timeout):
+            pending = next(iter(turn.user_inputs.values()))
+            ctx.turns.resolve_user_input(turn.id, pending.id, "2026 年度", True)
+            raise TimeoutError
+
+    monkeypatch.setattr(turns, "asyncio", AsyncioProxy())
+    assert await ctx.turns.request_user_input(conversation_id, {"question": "何年度ですか？"}) == {
+        "answer": "2026 年度",
+        "wasFreeform": True,
+    }
+    monkeypatch.undo()
+
+    session.gate.set()
+    await turn.task
+
+
 async def test_user_input_endpoint_validates_and_resolves_answers(ctx):
     from fastapi import HTTPException
 

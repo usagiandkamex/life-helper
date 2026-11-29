@@ -323,7 +323,7 @@ class TurnManager:
             return await asyncio.wait_for(asyncio.shield(pending.future), USER_INPUT_TIMEOUT_SECONDS)
         except TimeoutError:
             self._settle_user_input(turn, pending, "expired", "")
-            return {"answer": "", "wasFreeform": True}
+            return pending.future.result()
         except asyncio.CancelledError:
             self._settle_user_input(turn, pending, "cancelled", "")
             raise
