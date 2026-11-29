@@ -2,6 +2,40 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
+type MarkdownNode = {
+  type: string
+  value?: string
+  children?: MarkdownNode[]
+}
+
+function remarkFullWidthBold() {
+  return (tree: MarkdownNode) => {
+    const visit = (node: MarkdownNode) => {
+      if (!node.children) return
+      node.children = node.children.flatMap((child) => {
+        if (child.type !== 'text' || !child.value) {
+          visit(child)
+          return child
+        }
+
+        const nodes: MarkdownNode[] = []
+        const pattern = /＊＊([\s\S]+?)＊＊/g
+        let position = 0
+        for (const match of child.value.matchAll(pattern)) {
+          const start = match.index ?? 0
+          if (start > position) nodes.push({ type: 'text', value: child.value.slice(position, start) })
+          nodes.push({ type: 'strong', children: [{ type: 'text', value: match[1] }] })
+          position = start + match[0].length
+        }
+        if (!nodes.length) return child
+        if (position < child.value.length) nodes.push({ type: 'text', value: child.value.slice(position) })
+        return nodes
+      })
+    }
+    visit(tree)
+  }
+}
+
 // Answers often end with something to copy (a command, a snippet), so every code block gets a copy button.
 function CodeBlock({ children }: { children?: ReactNode }) {
   const ref = useRef<HTMLPreElement>(null)
@@ -35,7 +69,7 @@ export function Markdown({ text }: { text: string }) {
   return (
     <div className="markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkFullWidthBold]}
         components={{
           a: ({ href, children }) => (
             <a href={href} target="_blank" rel="noopener noreferrer nofollow">
