@@ -13,6 +13,7 @@ from copilot.session_events import (
     SessionErrorData,
     SessionIdleData,
     ToolExecutionCompleteData,
+    ToolExecutionCompleteResult,
     ToolExecutionStartData,
     UserMessageData,
 )
@@ -1200,13 +1201,28 @@ def test_message_times_come_from_the_session_events(client, ctx):
     assert map_event(delta, masker) == {"type": "delta", "text": "回"}
 
 
-def test_history_restores_completed_ask_user_questions_and_answers():
+@pytest.mark.parametrize(
+    ("success", "content", "answer"),
+    [
+        (True, '{"answer":"2026 secret"}', "2026 ***"),
+        (True, "2026", "2026"),
+        (True, '{"answer":"","wasFreeform":true}', None),
+        (True, '{"answer":"  "}', None),
+        (True, '{"answer":2026}', None),
+        (True, "", None),
+        (True, None, None),
+        (False, "User input timed out", None),
+    ],
+)
+def test_history_only_restores_answered_ask_user_questions(success, content, answer):
     from life_helper.copilot_integration.events import history_from_events
     from life_helper.security import SecretMasker
 
-    completed = object.__new__(ToolExecutionCompleteData)
-    object.__setattr__(completed, "tool_call_id", "ask-1")
-    object.__setattr__(completed, "result", SimpleNamespace(content='{"answer":"2026 secret"}'))
+    completed = ToolExecutionCompleteData(
+        tool_call_id="ask-1",
+        success=success,
+        result=ToolExecutionCompleteResult(content=content) if content is not None else None,
+    )
     events = [
         SimpleNamespace(
             data=ToolExecutionStartData(
@@ -1218,13 +1234,17 @@ def test_history_restores_completed_ask_user_questions_and_answers():
         SimpleNamespace(data=completed),
     ]
 
-    assert history_from_events(events, SecretMasker(["secret"]), "conversation-id") == [
+    history = history_from_events(events, SecretMasker(["secret"]), "conversation-id")
+    if answer is None:
+        assert history == []
+        return
+    assert history == [
         {
             "role": "input",
             "question": "Which year?",
             "choices": ["2025", "2026"],
             "allow_freeform": False,
-            "answer": "2026 ***",
+            "answer": answer,
         }
     ]
 
@@ -1804,3 +1824,40 @@ async def test_user_input_endpoint_validates_and_resolves_answers(ctx):
     with pytest.raises(HTTPException) as error:
         await answer_user_input(turn.id, pending.id, UserInputBody(answer="", choice_index=1), user=None, ctx=ctx)
     assert error.value.status_code == 409
+
+
+@pytest.mark.parametrize(("answer", "sensitive"), [("2026 年度", False), ("口座番号: 1234567", True)])
+async def test_user_input_endpoint_requires_confirmation_for_sensitive_freeform_answers(ctx, answer, sensitive):
+    from fastapi import HTTPException
+
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import UserInputBody, answer_user_input
+    from life_helper.copilot_integration.turns import PendingUserInput, Turn
+
+    init_core(ctx)
+    init_chat(ctx)
+    turn = Turn(id="turn-id", conversation_id="conversation-id")
+    pending = PendingUserInput(
+        id="input-id",
+        question="質問",
+        choices=[],
+        allow_freeform=True,
+        future=asyncio.get_running_loop().create_future(),
+    )
+    turn.user_inputs[pending.id] = pending
+    ctx.turns._turns[turn.id] = turn
+    body = UserInputBody(answer=answer, freeform=True)
+
+    if sensitive:
+        with pytest.raises(HTTPException) as error:
+            await answer_user_input(turn.id, pending.id, body, user=None, ctx=ctx)
+        assert error.value.status_code == 422
+        assert error.value.detail["code"] == "sensitive_data"
+        assert error.value.detail["kinds"] == ["bank_account"]
+        assert answer not in error.value.detail["message"]
+        assert not pending.future.done() and pending.status == "pending"
+        assert turn.events == []
+        body.confirm_sensitive = True
+
+    assert await answer_user_input(turn.id, pending.id, body, user=None, ctx=ctx) == {"ok": True}
+    assert pending.future.result() == {"answer": answer, "wasFreeform": True}

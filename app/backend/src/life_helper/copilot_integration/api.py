@@ -90,10 +90,22 @@ class UserInputBody(BaseModel):
     answer: str = Field(default="", max_length=MAX_PROMPT_CHARS)
     freeform: bool = False
     choice_index: int | None = Field(default=None, ge=0)
+    confirm_sensitive: bool = False
 
 
 def _reauth() -> HTTPException:
     return HTTPException(status.HTTP_409_CONFLICT, {"code": "reauth", "message": "GitHub への再ログインが必要です"})
+
+
+def _sensitive_data_error(kinds: list[str], where: str = "") -> HTTPException:
+    return HTTPException(
+        status.HTTP_422_UNPROCESSABLE_CONTENT,
+        {
+            "code": "sensitive_data",
+            "kinds": kinds,
+            "message": f"機微情報の可能性があります{where}: " + "、".join(SENSITIVE_LABELS[k] for k in kinds),
+        },
+    )
 
 
 @router.get("/models")
@@ -340,14 +352,7 @@ async def start_turn(
     kinds = detect_sensitive(f"{body.prompt}\n\n{prepared.raw_text}")
     if kinds and not body.confirm_sensitive:
         where = "（添付ファイルを含む）" if detect_sensitive(prepared.raw_text) else ""
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            {
-                "code": "sensitive_data",
-                "kinds": kinds,
-                "message": f"機微情報の可能性があります{where}: " + "、".join(SENSITIVE_LABELS[k] for k in kinds),
-            },
-        )
+        raise _sensitive_data_error(kinds, where)
     if body.mode is not None:
         answering = ctx.turns.answering(conversation_id)
         if answering is not None:
@@ -450,6 +455,10 @@ async def answer_user_input(
     user: CurrentUser = Depends(require_user),
     ctx: AppContext = Depends(get_ctx),
 ) -> dict:
+    if body.freeform and not body.confirm_sensitive:
+        kinds = detect_sensitive(body.answer)
+        if kinds:
+            raise _sensitive_data_error(kinds)
     try:
         ctx.turns.resolve_user_input(turn_id, input_id, body.answer, body.freeform, body.choice_index)
     except UserInputNotFoundError as e:

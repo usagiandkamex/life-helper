@@ -17,14 +17,26 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!answer.trim()) return
+    if (sending || !answer.trim()) return
     setSending(true)
     setError('')
-    try {
-      await api(`/api/turns/${item.turnId}/inputs/${item.id}`, {
+    const send = (confirmSensitive = false) =>
+      api(`/api/turns/${item.turnId}/inputs/${item.id}`, {
         method: 'POST',
-        body: json({ answer: isFreeform ? answer : '', freeform: isFreeform, choice_index: isFreeform ? undefined : choiceIndex }),
+        body: json({
+          answer: isFreeform ? answer : '',
+          freeform: isFreeform,
+          choice_index: isFreeform ? undefined : choiceIndex,
+          confirm_sensitive: confirmSensitive,
+        }),
       })
+    try {
+      try {
+        await send()
+      } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'sensitive_data')) throw e
+        if (window.confirm(`${e.message}\nこの回答を Copilot に送信しますか？`)) await send(true)
+      }
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 409)) setError((e as Error).message)
     } finally {
@@ -51,7 +63,7 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
     <form className="msg user-input pending" onSubmit={submit}>
       <p className="user-input-question">{item.question}</p>
       {item.choices.length > 0 && (
-        <fieldset>
+        <fieldset disabled={sending}>
           <legend>回答を選んでください</legend>
           {item.choices.map((choice, index) => (
             <label key={index}>
@@ -84,6 +96,7 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
           aria-label="回答"
           value={customAnswer}
           onChange={(e) => setCustomAnswer(e.target.value)}
+          disabled={sending}
           rows={2}
           autoFocus={isFreeform}
         />

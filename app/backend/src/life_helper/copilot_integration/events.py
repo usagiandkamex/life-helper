@@ -244,10 +244,12 @@ def history_from_events(events: list[Any], masker: SecretMasker, conversation_id
                     call["subagent"] = True
                 messages.append(call)
             case ToolExecutionCompleteData() if data.tool_call_id in user_inputs:
+                request = user_inputs.pop(data.tool_call_id)
+                if not data.success:
+                    continue
                 result = getattr(data.result, "content", None) if data.result is not None else None
                 parsed = _as_dict(result)
                 answer = parsed.get("answer") if parsed is not None else result
-                if not isinstance(answer, str):
-                    answer = ""
-                messages.append(user_inputs.pop(data.tool_call_id) | {"answer": masker.mask_text(answer)})
+                if isinstance(answer, str) and answer.strip():
+                    messages.append(request | {"answer": masker.mask_text(answer)})
     return messages
