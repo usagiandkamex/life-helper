@@ -6,10 +6,14 @@ type MarkdownNode = {
   type: string
   value?: string
   children?: MarkdownNode[]
+  position?: {
+    start?: { offset?: number }
+    end?: { offset?: number }
+  }
 }
 
-function remarkFullWidthBold() {
-  return (tree: MarkdownNode) => {
+function remarkBoldMarkers() {
+  return (tree: MarkdownNode, file: { value?: string | Uint8Array }) => {
     const visit = (node: MarkdownNode) => {
       if (!node.children) return
       node.children = node.children.flatMap((child) => {
@@ -19,12 +23,18 @@ function remarkFullWidthBold() {
         }
 
         const nodes: MarkdownNode[] = []
-        const pattern = /＊＊([\s\S]+?)＊＊/g
+        const { start, end } = child.position ?? {}
+        const source =
+          typeof file.value === 'string' && start?.offset !== undefined && end?.offset !== undefined
+            ? file.value.slice(start.offset, end.offset)
+            : undefined
+        const allowAscii = source === child.value
+        const pattern = allowAscii ? /＊＊([\s\S]+?)＊＊|\*\*([\s\S]+?)\*\*/g : /＊＊([\s\S]+?)＊＊/g
         let position = 0
         for (const match of child.value.matchAll(pattern)) {
           const start = match.index ?? 0
           if (start > position) nodes.push({ type: 'text', value: child.value.slice(position, start) })
-          nodes.push({ type: 'strong', children: [{ type: 'text', value: match[1] }] })
+          nodes.push({ type: 'strong', children: [{ type: 'text', value: match[2] ?? match[1] }] })
           position = start + match[0].length
         }
         if (!nodes.length) return child
@@ -69,7 +79,7 @@ export function Markdown({ text }: { text: string }) {
   return (
     <div className="markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkFullWidthBold]}
+        remarkPlugins={[remarkGfm, remarkBoldMarkers]}
         components={{
           a: ({ href, children }) => (
             <a href={href} target="_blank" rel="noopener noreferrer nofollow">
