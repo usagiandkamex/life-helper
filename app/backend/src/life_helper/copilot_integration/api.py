@@ -87,8 +87,9 @@ class ApprovalBody(BaseModel):
 
 
 class UserInputBody(BaseModel):
-    answer: str = Field(min_length=1, max_length=MAX_PROMPT_CHARS)
+    answer: str = Field(default="", max_length=MAX_PROMPT_CHARS)
     freeform: bool = False
+    choice_index: int | None = Field(default=None, ge=0)
 
 
 def _reauth() -> HTTPException:
@@ -450,7 +451,7 @@ async def answer_user_input(
     ctx: AppContext = Depends(get_ctx),
 ) -> dict:
     try:
-        ctx.turns.resolve_user_input(turn_id, input_id, body.answer, body.freeform)
+        ctx.turns.resolve_user_input(turn_id, input_id, body.answer, body.freeform, body.choice_index)
     except UserInputNotFoundError as e:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "question not found (it may have expired)") from e
     except UserInputResolvedError as e:

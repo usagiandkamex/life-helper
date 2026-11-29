@@ -5,12 +5,15 @@ import type { UserInputItem } from '../chatItems'
 const CUSTOM_ANSWER = '__custom__'
 
 export function UserInputCard({ item }: { item: UserInputItem }) {
-  const [selection, setSelection] = useState(item.choices[0] ?? (item.allowFreeform ? CUSTOM_ANSWER : ''))
+  const [selection, setSelection] = useState<number | string>(
+    item.choices.length ? 0 : item.allowFreeform ? CUSTOM_ANSWER : '',
+  )
   const [customAnswer, setCustomAnswer] = useState('')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
   const isFreeform = !item.choices.length || selection === CUSTOM_ANSWER
-  const answer = isFreeform ? customAnswer : selection
+  const choiceIndex = typeof selection === 'number' ? selection : -1
+  const answer = isFreeform ? customAnswer : item.choices[choiceIndex] ?? ''
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -20,7 +23,7 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
     try {
       await api(`/api/turns/${item.turnId}/inputs/${item.id}`, {
         method: 'POST',
-        body: json({ answer, freeform: isFreeform }),
+        body: json({ answer: isFreeform ? answer : '', freeform: isFreeform, choice_index: isFreeform ? undefined : choiceIndex }),
       })
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 409)) setError((e as Error).message)
@@ -36,7 +39,12 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
         : item.status === 'expired'
           ? '時間切れになりました。必要なら、もう一度質問してください。'
           : '回答が中断されました。'
-    return <div className={`msg user-input ${item.status}`}>{status}</div>
+    return (
+      <div className={`msg user-input ${item.status}`}>
+        <p className="user-input-question">{item.question}</p>
+        {status}
+      </div>
+    )
   }
 
   return (
@@ -46,13 +54,13 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
         <fieldset>
           <legend>回答を選んでください</legend>
           {item.choices.map((choice, index) => (
-            <label key={`${choice}-${index}`}>
+            <label key={index}>
               <input
                 type="radio"
                 name={`user-input-${item.id}`}
-                value={choice}
-                checked={selection === choice}
-                onChange={() => setSelection(choice)}
+                value={index}
+                checked={selection === index}
+                onChange={() => setSelection(index)}
               />
               {choice}
             </label>

@@ -60,6 +60,7 @@ export type HistoryMessage =
   | { role: 'user'; content: string; attachments?: AttachmentInfo[]; at?: string }
   | { role: 'assistant'; content: string; at?: string }
   | { role: 'tool'; name: string; args: string; subagent?: boolean }
+  | { role: 'input'; question: string; choices: string[]; allow_freeform: boolean; answer: string }
 
 export type FileEntry = { path: string; size: number; modified: string; writable: boolean }
 

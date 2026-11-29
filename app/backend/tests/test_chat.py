@@ -12,6 +12,7 @@ from copilot.session_events import (
     AssistantMessageDeltaData,
     SessionErrorData,
     SessionIdleData,
+    ToolExecutionCompleteData,
     ToolExecutionStartData,
     UserMessageData,
 )
@@ -1199,6 +1200,35 @@ def test_message_times_come_from_the_session_events(client, ctx):
     assert map_event(delta, masker) == {"type": "delta", "text": "回"}
 
 
+def test_history_restores_completed_ask_user_questions_and_answers():
+    from life_helper.copilot_integration.events import history_from_events
+    from life_helper.security import SecretMasker
+
+    completed = object.__new__(ToolExecutionCompleteData)
+    object.__setattr__(completed, "tool_call_id", "ask-1")
+    object.__setattr__(completed, "result", SimpleNamespace(content='{"answer":"2026 secret"}'))
+    events = [
+        SimpleNamespace(
+            data=ToolExecutionStartData(
+                tool_call_id="ask-1",
+                tool_name="ask_user",
+                arguments={"question": "Which year?", "choices": ["2025", "2026"], "allowFreeform": False},
+            )
+        ),
+        SimpleNamespace(data=completed),
+    ]
+
+    assert history_from_events(events, SecretMasker(["secret"]), "conversation-id") == [
+        {
+            "role": "input",
+            "question": "Which year?",
+            "choices": ["2025", "2026"],
+            "allow_freeform": False,
+            "answer": "2026 ***",
+        }
+    ]
+
+
 async def test_model_list_reports_vision_support(ctx, tmp_path):
     from copilot.client import ModelCapabilities, ModelInfo, ModelLimits, ModelSupports
 
@@ -1616,6 +1646,8 @@ async def test_stopping_turn_takes_no_more_messages(ctx):
 
 
 async def test_ask_user_request_waits_for_a_valid_chat_answer(ctx):
+    from life_helper.security import SecretMasker
+
     class WaitingSession(FakeSession):
         def __init__(self):
             super().__init__()
@@ -1627,10 +1659,14 @@ async def test_ask_user_request_waits_for_a_valid_chat_answer(ctx):
 
     session = WaitingSession()
     conversation_id, turn = await start_turn_directly(ctx, session)
+    ctx.turns.masker = SecretMasker(["hidden-token"])
+    question = "q" * 995 + "hidden-token"
+    first_choice = "x" * 197 + "hidden-token first"
+    second_choice = "x" * 197 + "hidden-token second"
     request = asyncio.create_task(
         ctx.turns.request_user_input(
             conversation_id,
-            {"question": "どの年度ですか？", "choices": ["今年", "来年"], "allowFreeform": False},
+            {"question": question, "choices": [first_choice, second_choice], "allowFreeform": False},
         )
     )
     for _ in range(20):
@@ -1641,18 +1677,25 @@ async def test_ask_user_request_waits_for_a_valid_chat_answer(ctx):
     assert turn.events[-1] == {
         "type": "input_request",
         "id": pending.id,
-        "question": "どの年度ですか？",
-        "choices": ["今年", "来年"],
+        "question": "q" * 995 + "***",
+        "choices": ["x" * 197 + "***", "x" * 197 + "***"],
         "allow_freeform": False,
     }
+    assert pending.choices == [first_choice, second_choice]
+    assert "hidden-token" not in json.dumps(turn.events[-1])
 
     from life_helper.copilot_integration.turns import UserInputInvalidError
 
     with pytest.raises(UserInputInvalidError):
         ctx.turns.resolve_user_input(turn.id, pending.id, "前年度", False)
-    ctx.turns.resolve_user_input(turn.id, pending.id, "今年", False)
-    assert await request == {"answer": "今年", "wasFreeform": False}
-    assert turn.events[-1] == {"type": "input_result", "id": pending.id, "status": "answered", "answer": "今年"}
+    ctx.turns.resolve_user_input(turn.id, pending.id, "", False, choice_index=1)
+    assert await request == {"answer": second_choice, "wasFreeform": False}
+    assert turn.events[-1] == {
+        "type": "input_result",
+        "id": pending.id,
+        "status": "answered",
+        "answer": "x" * 197 + "*** second",
+    }
 
     session.gate.set()
     await turn.task
@@ -1688,6 +1731,41 @@ async def test_aborting_turn_releases_pending_user_input(ctx):
     assert {"type": "input_result", "id": pending.id, "status": "cancelled"} in turn.events
 
 
+async def test_cancelled_user_input_request_is_settled_before_removal(ctx):
+    class WaitingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def answer(self, prompt):
+            await self.gate.wait()
+            await super().answer(prompt)
+
+        async def abort(self):
+            self.gate.set()
+            await super().abort()
+
+    session = WaitingSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+    request = asyncio.create_task(ctx.turns.request_user_input(conversation_id, {"question": "確認しますか？"}))
+    for _ in range(20):
+        if turn.user_inputs:
+            break
+        await asyncio.sleep(0)
+    pending = next(iter(turn.user_inputs.values()))
+
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+    assert pending.future.done()
+    assert pending.status == "cancelled"
+    assert pending.id not in turn.user_inputs
+    assert {"type": "input_result", "id": pending.id, "status": "cancelled"} in turn.events
+    assert await ctx.turns.abort(turn.id)
+    await turn.task
+
+
 async def test_user_input_endpoint_validates_and_resolves_answers(ctx):
     from fastapi import HTTPException
 
@@ -1701,7 +1779,7 @@ async def test_user_input_endpoint_validates_and_resolves_answers(ctx):
     pending = PendingUserInput(
         id="input-id",
         question="質問",
-        choices=["選択肢"],
+        choices=["選択肢 1", "選択肢 2"],
         allow_freeform=False,
         future=asyncio.get_running_loop().create_future(),
     )
@@ -1713,11 +1791,16 @@ async def test_user_input_endpoint_validates_and_resolves_answers(ctx):
     assert error.value.status_code == 422
     assert not pending.future.done()
 
-    result = await answer_user_input(turn.id, pending.id, UserInputBody(answer="選択肢"), user=None, ctx=ctx)
+    result = await answer_user_input(turn.id, pending.id, UserInputBody(answer="", choice_index=1), user=None, ctx=ctx)
     assert result == {"ok": True}
-    assert pending.future.result() == {"answer": "選択肢", "wasFreeform": False}
-    assert turn.events[-1] == {"type": "input_result", "id": pending.id, "status": "answered", "answer": "選択肢"}
+    assert pending.future.result() == {"answer": "選択肢 2", "wasFreeform": False}
+    assert turn.events[-1] == {
+        "type": "input_result",
+        "id": pending.id,
+        "status": "answered",
+        "answer": "選択肢 2",
+    }
 
     with pytest.raises(HTTPException) as error:
-        await answer_user_input(turn.id, pending.id, UserInputBody(answer="選択肢"), user=None, ctx=ctx)
+        await answer_user_input(turn.id, pending.id, UserInputBody(answer="", choice_index=1), user=None, ctx=ctx)
     assert error.value.status_code == 409

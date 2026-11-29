@@ -170,12 +170,23 @@ export function applyEvent(
 }
 
 export function fromHistory(messages: HistoryMessage[]): Item[] {
-  return messages.map((m) =>
+  return messages.map((m, index) =>
     m.role === 'tool'
       ? { kind: 'tool', name: m.name, args: m.args, success: true, subagent: m.subagent }
       : m.role === 'user'
         ? { kind: 'user', text: m.content, attachments: m.attachments, at: m.at }
-        : { kind: 'assistant', text: m.content, at: m.at },
+        : m.role === 'input'
+          ? {
+              kind: 'input',
+              id: `history-${index}`,
+              turnId: '',
+              question: m.question,
+              choices: m.choices,
+              allowFreeform: m.allow_freeform,
+              status: 'answered',
+              answer: m.answer,
+            }
+          : { kind: 'assistant', text: m.content, at: m.at },
   )
 }
 

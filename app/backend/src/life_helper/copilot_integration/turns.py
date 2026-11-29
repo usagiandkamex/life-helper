@@ -27,7 +27,14 @@ from copilot.session_events import SessionErrorData, SessionIdleData, SessionMod
 from ..security import SecretMasker
 from .attachments import ATTACHMENT_ONLY_PROMPT, PreparedAttachments
 from .conversations import ConversationStore
-from .events import map_event, posted_now, subagent_event
+from .events import (
+    USER_INPUT_CHOICE_LIMIT,
+    USER_INPUT_MAX_CHOICES,
+    USER_INPUT_QUESTION_LIMIT,
+    map_event,
+    posted_now,
+    subagent_event,
+)
 from .manager import ActiveSession, CopilotManager, NoTokenError, SessionStateError
 from .policy import Approval, WriteScope
 
@@ -284,18 +291,20 @@ class TurnManager:
         turn = self.answering(conversation_id)
         if turn is None:
             return {"answer": "", "wasFreeform": True}
-        question = str(request.get("question") or "追加の情報を教えてください")[:1000]
+        question = self.masker.mask_text(str(request.get("question") or "追加の情報を教えてください"))[
+            :USER_INPUT_QUESTION_LIMIT
+        ]
         choices = request.get("choices")
         choices = (
-            [choice[:200] for choice in choices if isinstance(choice, str) and choice.strip()][:20]
+            [choice for choice in choices if isinstance(choice, str) and choice.strip()][:USER_INPUT_MAX_CHOICES]
             if isinstance(choices, list)
             else []
         )
         allow_freeform = request.get("allowFreeform") is not False or not choices
         pending = PendingUserInput(
             id=uuid.uuid4().hex,
-            question=self.masker.mask_text(question),
-            choices=[self.masker.mask_text(choice) for choice in choices],
+            question=question,
+            choices=choices,
             allow_freeform=allow_freeform,
             future=asyncio.get_running_loop().create_future(),
         )
@@ -306,7 +315,7 @@ class TurnManager:
                 "type": "input_request",
                 "id": pending.id,
                 "question": pending.question,
-                "choices": pending.choices,
+                "choices": [self.masker.mask_text(choice)[:USER_INPUT_CHOICE_LIMIT] for choice in pending.choices],
                 "allow_freeform": pending.allow_freeform,
             },
         )
@@ -315,23 +324,35 @@ class TurnManager:
         except TimeoutError:
             self._settle_user_input(turn, pending, "expired", "")
             return {"answer": "", "wasFreeform": True}
+        except asyncio.CancelledError:
+            self._settle_user_input(turn, pending, "cancelled", "")
+            raise
         finally:
             turn.user_inputs.pop(pending.id, None)
 
-    def resolve_user_input(self, turn_id: str, input_id: str, answer: str, was_freeform: bool) -> None:
+    def resolve_user_input(
+        self, turn_id: str, input_id: str, answer: str, was_freeform: bool, choice_index: int | None = None
+    ) -> None:
         turn = self._turns.get(turn_id)
         pending = turn.user_inputs.get(input_id) if turn is not None else None
         if turn is None or pending is None:
             raise UserInputNotFoundError(input_id)
         if pending.status != "pending" or turn.stopping:
             raise UserInputResolvedError(input_id)
-        if not answer.strip():
-            raise UserInputInvalidError("回答を入力してください")
         if was_freeform:
-            if not pending.allow_freeform:
+            if not answer.strip():
+                raise UserInputInvalidError("回答を入力してください")
+            if choice_index is not None or not pending.allow_freeform:
                 raise UserInputInvalidError("自由入力は選べません")
-        elif answer not in pending.choices:
-            raise UserInputInvalidError("選択肢から回答を選んでください")
+        elif choice_index is not None:
+            if choice_index < 0 or choice_index >= len(pending.choices):
+                raise UserInputInvalidError("選択肢から回答を選んでください")
+            answer = pending.choices[choice_index]
+        else:
+            if not answer.strip():
+                raise UserInputInvalidError("回答を入力してください")
+            if answer not in pending.choices:
+                raise UserInputInvalidError("選択肢から回答を選んでください")
         self._settle_user_input(turn, pending, "answered", answer, was_freeform)
 
     def _settle_user_input(
