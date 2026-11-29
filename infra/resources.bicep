@@ -185,7 +185,7 @@ var volumes = [
 var volumeMounts = [{ volumeName: 'data', mountPath: '/data' }]
 var registries = [{ server: registry.properties.loginServer, identity: identity.id }]
 
-resource app 'Microsoft.App/containerApps@2024-03-01' = {
+resource app 'Microsoft.App/containerApps@2025-07-01' = {
   name: appName
   location: location
   tags: union(tags, { 'azd-service-name': 'app' })
@@ -231,7 +231,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
         }
       ]
       // Single replica: chat sessions, the SSE event buffer and Copilot session state live in one process.
-      scale: { minReplicas: 0, maxReplicas: 1 }
+      scale: { minReplicas: 0, maxReplicas: 1, cooldownPeriod: 3600 }
       // Time to finish requests and record runs in progress as interrupted before the container is killed.
       terminationGracePeriodSeconds: 60
       volumes: hasImage ? volumes : []
