@@ -1206,6 +1206,7 @@ def test_message_times_come_from_the_session_events(client, ctx):
     [
         (True, '{"answer":"2026 secret"}', "2026 ***"),
         (True, "2026", "2026"),
+        (True, '{"answer":{"year":2026}}', '{"year": 2026}'),
         (True, '{"answer":"","wasFreeform":true}', None),
         (True, '{"answer":"  "}', None),
         (True, '{"answer":2026}', None),

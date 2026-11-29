@@ -250,6 +250,8 @@ def history_from_events(events: list[Any], masker: SecretMasker, conversation_id
                 result = getattr(data.result, "content", None) if data.result is not None else None
                 parsed = _as_dict(result)
                 answer = parsed.get("answer") if parsed is not None else result
+                if isinstance(answer, (dict, list)):
+                    answer = json.dumps(answer, ensure_ascii=False, default=str)
                 if isinstance(answer, str) and answer.strip():
                     messages.append(request | {"answer": masker.mask_text(answer)})
     return messages
