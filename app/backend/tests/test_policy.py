@@ -378,6 +378,24 @@ def test_system_message_contains_kb_profile_and_rules(kb):
 
 
 @pytest.mark.parametrize("automation", [False, True])
+def test_system_message_encourages_visual_answers(kb, automation):
+    msg = build_system_message(kb, automation=automation)
+    assert "視覚化が理解に役立つときだけ" in msg
+    assert "1〜5 行程度の短いテキスト図" in msg
+    assert "Mermaid など未対応の図記法は使わない" in msg
+    assert "シミュレーションツールが返すグラフはチャットに自動表示" in msg
+    assert "外部サイトの画像を Markdown 画像として埋め込まない" in msg
+    assert "このアプリでは表示できません" in msg and "出典 URL" in msg
+    assert "browser_screenshot" not in msg
+
+
+def test_browser_rules_use_screenshots_only_when_helpful(kb):
+    msg = build_system_message(kb, browser=True)
+    assert "フォームの配置など画面の見た目自体が必要で" in msg
+    assert "`browser_read` の文章だけでは分からない場合に限り `browser_screenshot`" in msg
+
+
+@pytest.mark.parametrize("automation", [False, True])
 @pytest.mark.parametrize("browser", [False, True])
 @pytest.mark.parametrize("subagents", [False, True])
 def test_web_research_rules_prefer_api_and_get_and_balance_product_sources(kb, automation, browser, subagents):
