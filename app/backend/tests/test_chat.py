@@ -372,9 +372,11 @@ class FakeClient:
         self.created: list[str] = []
         self.resumed: list[str] = []
         self.deleted: list[str] = []
+        self.options: list[dict] = []
 
     async def create_session(self, session_id, **options):
         self.created.append(session_id)
+        self.options.append(options)
         (self.base_dir / "session-state" / session_id).mkdir(parents=True, exist_ok=True)
         return FakeSession()
 
@@ -382,6 +384,7 @@ class FakeClient:
         if self.fail_resume:
             raise RuntimeError("corrupted")
         self.resumed.append(session_id)
+        self.options.append(options)
         return FakeSession()
 
     async def delete_session(self, session_id):
@@ -409,6 +412,7 @@ async def test_manager_resume_only_when_state_exists_and_delete_is_verified(ctx,
     # No stored state: resume=True falls back to creating the session.
     await manager.open_session("c1", model="auto", resume=True)
     assert fake_client.created == ["c1"] and fake_client.resumed == []
+    assert callable(fake_client.options[0]["on_user_input_request"])
     await manager.close_session("c1")
     # Stored state exists: resume is used.
     await manager.open_session("c1", model="auto", resume=True)
@@ -1609,3 +1613,111 @@ async def test_stopping_turn_takes_no_more_messages(ctx):
     [chunk async for chunk in ctx.turns.stream(turn)]
     assert session.prompts == []  # 中断 came before the session was open: nothing was sent
     assert turn.events[-1] == {"type": "end", "unsent": [{"id": waiting.id, "text": "あとで聞くこと"}]}
+
+
+async def test_ask_user_request_waits_for_a_valid_chat_answer(ctx):
+    class WaitingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def answer(self, prompt):
+            await self.gate.wait()
+            await super().answer(prompt)
+
+    session = WaitingSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+    request = asyncio.create_task(
+        ctx.turns.request_user_input(
+            conversation_id,
+            {"question": "どの年度ですか？", "choices": ["今年", "来年"], "allowFreeform": False},
+        )
+    )
+    for _ in range(20):
+        if turn.user_inputs:
+            break
+        await asyncio.sleep(0)
+    pending = next(iter(turn.user_inputs.values()))
+    assert turn.events[-1] == {
+        "type": "input_request",
+        "id": pending.id,
+        "question": "どの年度ですか？",
+        "choices": ["今年", "来年"],
+        "allow_freeform": False,
+    }
+
+    from life_helper.copilot_integration.turns import UserInputInvalidError
+
+    with pytest.raises(UserInputInvalidError):
+        ctx.turns.resolve_user_input(turn.id, pending.id, "前年度", False)
+    ctx.turns.resolve_user_input(turn.id, pending.id, "今年", False)
+    assert await request == {"answer": "今年", "wasFreeform": False}
+    assert turn.events[-1] == {"type": "input_result", "id": pending.id, "status": "answered", "answer": "今年"}
+
+    session.gate.set()
+    await turn.task
+
+
+async def test_aborting_turn_releases_pending_user_input(ctx):
+    class WaitingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def answer(self, prompt):
+            await self.gate.wait()
+            await super().answer(prompt)
+
+        async def abort(self):
+            self.gate.set()
+            await super().abort()
+
+    session = WaitingSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+    request = asyncio.create_task(ctx.turns.request_user_input(conversation_id, {"question": "確認しますか？"}))
+    for _ in range(20):
+        if turn.user_inputs:
+            break
+        await asyncio.sleep(0)
+    pending = next(iter(turn.user_inputs.values()))
+
+    assert await ctx.turns.abort(turn.id)
+    assert await request == {"answer": "", "wasFreeform": True}
+    await turn.task
+    assert turn.events[-1] == {"type": "end"}
+    assert {"type": "input_result", "id": pending.id, "status": "cancelled"} in turn.events
+
+
+async def test_user_input_endpoint_validates_and_resolves_answers(ctx):
+    from fastapi import HTTPException
+
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import UserInputBody, answer_user_input
+    from life_helper.copilot_integration.turns import PendingUserInput, Turn
+
+    init_core(ctx)
+    init_chat(ctx)
+    turn = Turn(id="turn-id", conversation_id="conversation-id")
+    pending = PendingUserInput(
+        id="input-id",
+        question="質問",
+        choices=["選択肢"],
+        allow_freeform=False,
+        future=asyncio.get_running_loop().create_future(),
+    )
+    turn.user_inputs[pending.id] = pending
+    ctx.turns._turns[turn.id] = turn
+
+    with pytest.raises(HTTPException) as error:
+        await answer_user_input(turn.id, pending.id, UserInputBody(answer="別の回答"), user=None, ctx=ctx)
+    assert error.value.status_code == 422
+    assert not pending.future.done()
+
+    result = await answer_user_input(turn.id, pending.id, UserInputBody(answer="選択肢"), user=None, ctx=ctx)
+    assert result == {"ok": True}
+    assert pending.future.result() == {"answer": "選択肢", "wasFreeform": False}
+    assert turn.events[-1] == {"type": "input_result", "id": pending.id, "status": "answered", "answer": "選択肢"}
+
+    with pytest.raises(HTTPException) as error:
+        await answer_user_input(turn.id, pending.id, UserInputBody(answer="選択肢"), user=None, ctx=ctx)
+    assert error.value.status_code == 409

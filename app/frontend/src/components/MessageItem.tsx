@@ -2,6 +2,7 @@ import { formatTime } from '../api'
 import { TOOL_LABELS, type Item } from '../chatItems'
 import { ApprovalCard } from './ApprovalCard'
 import { AttachmentList } from './AttachmentList'
+import { UserInputCard } from './UserInputCard'
 import { LazyChart } from './LazyChart'
 import { Markdown } from './Markdown'
 
@@ -76,6 +77,8 @@ export function MessageItem({ item, onSchedule }: { item: Item; onSchedule?: (te
       return <div className="banner error">{item.message}</div>
     case 'approval':
       return <ApprovalCard item={item} />
+    case 'input':
+      return <UserInputCard item={item} />
     case 'note':
       return <p className="hint msg-note">{item.text}</p>
   }

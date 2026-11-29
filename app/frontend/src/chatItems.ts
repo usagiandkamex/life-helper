@@ -27,6 +27,17 @@ export type ApprovalItem = {
   written?: boolean
 }
 
+export type UserInputItem = {
+  kind: 'input'
+  id: string
+  turnId: string
+  question: string
+  choices: string[]
+  allowFreeform: boolean
+  status: 'pending' | 'answered' | 'cancelled' | 'expired'
+  answer?: string
+}
+
 export type Item =
   // at: when the message was posted (ISO 8601), shown next to it; missing while an answer is still being written,
   // and on the messages of conversations from before the time was recorded.
@@ -45,6 +56,7 @@ export type Item =
     }
   | { kind: 'file_write'; path: string; diff: string }
   | ApprovalItem
+  | UserInputItem
   | { kind: 'error'; message: string }
   | { kind: 'note'; text: string }
 
@@ -110,6 +122,24 @@ export function applyEvent(
       if (idx >= 0) next[idx] = { ...(next[idx] as ApprovalItem), status: ev.status }
       return next
     }
+    case 'input_request':
+      if (next.some((item) => item.kind === 'input' && item.id === ev.id)) return items
+      closeStreaming()
+      next.push({
+        kind: 'input',
+        id: ev.id,
+        turnId,
+        question: ev.question,
+        choices: ev.choices,
+        allowFreeform: ev.allow_freeform,
+        status: 'pending',
+      })
+      return next
+    case 'input_result': {
+      const idx = next.findIndex((item) => item.kind === 'input' && item.id === ev.id)
+      if (idx >= 0) next[idx] = { ...(next[idx] as UserInputItem), status: ev.status, answer: ev.answer }
+      return next
+    }
     case 'error':
       closeStreaming()
       next.push({ kind: 'error', message: ev.message })
@@ -170,6 +200,7 @@ export function applyWaitingEvent(waiting: WaitingMessage[], ev: TurnEvent): Wai
 }
 
 export const TOOL_LABELS: Record<string, string> = {
+  ask_user: '確認中',
   view: 'ファイルを読む',
   grep: '知識を検索',
   rg: '知識を検索',

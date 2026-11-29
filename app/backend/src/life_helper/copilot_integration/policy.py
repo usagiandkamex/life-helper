@@ -28,7 +28,7 @@ from .agents import MAX_TASKS_PER_ANSWER, RESEARCH_AGENT, RESEARCH_AGENT_TOOLS
 logger = logging.getLogger(__name__)
 
 # The runtime names some tools per model: GPT-family models search with ``rg`` (paths only) instead of ``grep``.
-ALLOWED_BUILTINS = ("view", "grep", "rg", "glob", "web_fetch", "skill", "task")
+ALLOWED_BUILTINS = ("view", "grep", "rg", "glob", "web_fetch", "skill", "task", "ask_user")
 READ_TOOLS = ("view", "grep", "rg", "glob")
 # ``task`` runs one sub-agent; the runtime names its arguments differently per model family.
 TASK_TOOL = "task"
@@ -96,6 +96,7 @@ class ToolPolicy:
     allow_write: bool = True
     # Chat: every knowledge-base write waits for the user's approval, and is refused without an approver.
     require_approval: bool = False
+    allow_user_input: bool = True
     # The answer may hand a self-contained research theme to the read-only sub-agent (``task``); chat and automation
     # alike. The sub-agent runs in the foreground (``sync``), so several ``task`` calls are served one after another,
     # not concurrently. The automation runner waits for its own agent's idle so a sub-agent's idle does not end the
@@ -205,6 +206,8 @@ class ToolPolicy:
             return None
         if tool not in ALLOWED_BUILTINS:
             return self._hook_deny(f"このツールは許可されていません: {tool}")
+        if tool == "ask_user" and not self.allow_user_input:
+            return self._hook_deny("オートメーションでは利用者に質問できません")
         if tool == "skill":
             return None
         raw_args = hook_input.get("toolArgs")

@@ -31,6 +31,9 @@ from .turns import (
     ApprovalResolvedError,
     TurnBusyError,
     TurnNotFoundError,
+    UserInputInvalidError,
+    UserInputNotFoundError,
+    UserInputResolvedError,
     WaitingLimitError,
 )
 
@@ -81,6 +84,11 @@ class TurnBody(BaseModel):
 
 class ApprovalBody(BaseModel):
     decision: Literal["approve", "approve_all", "reject"]
+
+
+class UserInputBody(BaseModel):
+    answer: str = Field(min_length=1, max_length=MAX_PROMPT_CHARS)
+    freeform: bool = False
 
 
 def _reauth() -> HTTPException:
@@ -431,6 +439,25 @@ async def decide_approval(
     except ApprovalResolvedError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, {"code": "resolved", "status": str(e)}) from e
     return {"status": result}
+
+
+@router.post("/turns/{turn_id}/inputs/{input_id}")
+async def answer_user_input(
+    turn_id: str,
+    input_id: str,
+    body: UserInputBody,
+    user: CurrentUser = Depends(require_user),
+    ctx: AppContext = Depends(get_ctx),
+) -> dict:
+    try:
+        ctx.turns.resolve_user_input(turn_id, input_id, body.answer, body.freeform)
+    except UserInputNotFoundError as e:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "question not found (it may have expired)") from e
+    except UserInputResolvedError as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, "question has already been answered") from e
+    except UserInputInvalidError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+    return {"ok": True}
 
 
 @router.post("/memories/organize")

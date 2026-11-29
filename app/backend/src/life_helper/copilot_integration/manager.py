@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -54,8 +55,12 @@ class ActiveSession:
                 logger.warning("failed to release tool resources")
 
 
-def available_toolset(has_skills: bool, subagents: bool = False) -> ToolSet:
-    builtins = [t for t in ALLOWED_BUILTINS if (t != "skill" or has_skills) and (t != TASK_TOOL or subagents)]
+def available_toolset(has_skills: bool, subagents: bool = False, allow_user_input: bool = False) -> ToolSet:
+    builtins = [
+        t
+        for t in ALLOWED_BUILTINS
+        if (t != "skill" or has_skills) and (t != TASK_TOOL or subagents) and (t != "ask_user" or allow_user_input)
+    ]
     return ToolSet().add_builtin(builtins).add_custom("*")
 
 
@@ -161,6 +166,7 @@ class CopilotManager:
             allow_write=allow_write,
             # Unattended automations cannot answer an approval card; they follow their own allow_write setting.
             require_approval=not self.automation,
+            allow_user_input=not self.automation,
             # Chat and automation alike may delegate a self-contained look-up to the read-only research sub-agent
             # (``task``); it runs in the foreground, so delegated tasks are served one at a time. The automation runner
             # waits for its own agent's idle (send_and_wait_own), so a sub-agent's idle does not cut the run short.
@@ -198,7 +204,7 @@ class CopilotManager:
             "on_permission_request": policy.handle_permission,
             "hooks": policy.hooks(),
             "tools": [spec.tool for spec in specs],
-            "available_tools": available_toolset(has_skills, subagents),
+            "available_tools": available_toolset(has_skills, subagents, allow_user_input=not self.automation),
             "system_message": {"mode": "append", "content": system_message},
             "working_directory": str(s.knowledge_dir),
             "streaming": True,
@@ -212,6 +218,16 @@ class CopilotManager:
         if has_skills:
             options["skill_directories"] = [str(s.skills_dir)]
         return options
+
+    def _user_input_handler(self, conversation_id: str):
+        async def handle(request: dict, invocation: dict) -> dict:
+            del invocation
+            turns = self.ctx.turns
+            if turns is None:
+                return {"answer": "", "wasFreeform": True}
+            return await turns.request_user_input(conversation_id, request)
+
+        return handle
 
     async def open_session(
         self,
@@ -251,6 +267,13 @@ class CopilotManager:
             )
             policy.write_scope = None if write_scope is KEEP else write_scope  # type: ignore[assignment]
             options = self.session_options(model=model, policy=policy, specs=specs, allow_write=allow_write)
+            if not self.automation:
+                input_handler = self._user_input_handler(session_id)
+                # SDK 1.x accepted the callback as a top-level option; current SDKs group it under interaction.
+                if "interaction" in inspect.signature(client.create_session).parameters:
+                    options["interaction"] = {"on_user_input_request": input_handler}
+                else:
+                    options["on_user_input_request"] = input_handler
             if resume and self.state_exists(session_id):
                 try:
                     session = await client.resume_session(session_id, **options)

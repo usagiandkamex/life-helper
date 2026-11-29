@@ -80,6 +80,13 @@ FOLLOW_UP_RULES = """\
 - 回答の途中で、利用者から追加のメッセージが届くことがあります。そのときは元の依頼への対応を途中でやめず、追加の内容とあわせて両方に対応してください。
 - 追加のメッセージが元の依頼の取り消しや変更なら、それに従ってください。"""
 
+USER_INPUT_RULES = """\
+# 利用者への確認（ask_user）
+- 不足している情報で回答や結果が大きく変わり、プロフィールや会話からも分からない場合にだけ確認してください。些細な好みは質問せず、前提を示して進めてください。
+- 金額・年度・日付などを推測して決めつけないでください。必要なら選びやすい具体的な選択肢を示し、自由入力も許可してください。
+- まず一番重要な点を短く尋ね、回答を待ってから続けてください。確認が不要なら ask_user を呼ばず、そのまま対応してください。
+- 回答が空の場合は、利用者の回答が得られなかったものとして扱い、勝手に推測で補わないでください。"""
+
 BROWSER_RULES = """\
 # ブラウザ（browser_* ツール）
 - 上の「Web の参照」に従い、API・`web_fetch` や別の公開資料で必要な情報を取得できない場合の最終手段としてだけ使ってください。検索結果や JavaScript を使うサイトというだけで最初から開かないでください。必要な理由と取得できなかった情報を短く説明してから、`browser_open` で開いて `browser_read`・`browser_click`・`browser_scroll`・`browser_fill` で不足分だけを調べてください。
@@ -159,4 +166,5 @@ def build_system_message(
             parts.append(APPROVAL_RULES)
         # Only the chat takes messages while it answers (「すぐに送信」).
         parts.append(FOLLOW_UP_RULES)
+        parts.append(USER_INPUT_RULES)
     return "\n\n".join(parts)
