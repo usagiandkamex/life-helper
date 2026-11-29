@@ -19,6 +19,7 @@ const KINDS = [
   ['stock', '株式'],
   ['etf', 'ETF'],
   ['reit', 'REIT'],
+  ['cash', '現金・預金'],
 ] as const
 const SOURCE_LABELS: Record<string, string> = {
   broker_csv: '証券会社 CSV',
@@ -246,10 +247,15 @@ function HoldingEditor({
   const [buyCost, setBuyCost] = useState('')
   const [totalQuantity, setTotalQuantity] = useState(groupNumber(holding.quantity))
   const [totalCost, setTotalCost] = useState(groupNumber(holding.cost_total))
+  const [cashAmount, setCashAmount] = useState(groupNumber(current.cost))
   const [costEdited, setCostEdited] = useState(false)
+  const cash = holding.kind === 'cash'
 
   let result: Totals | string | null
-  if (mode === 'buy') {
+  if (cash) {
+    const next = { quantity: 1, cost: parseNumber(cashAmount) }
+    result = totalsProblem(next) ?? next
+  } else if (mode === 'buy') {
     result = buyQuantity === '' || buyCost === '' ? null : afterPurchase(current, parseNumber(buyQuantity), parseNumber(buyCost))
   } else {
     // The field shows the cost rounded to yen; until it is edited, the exact cost is kept.
@@ -258,7 +264,7 @@ function HoldingEditor({
     result = totalsProblem(next) ?? next
   }
   const next = typeof result === 'object' ? result : null
-  const changed = next !== null && (next.quantity !== current.quantity || next.cost !== current.cost)
+  const changed = next !== null && (cash ? next.cost !== current.cost : next.quantity !== current.quantity || next.cost !== current.cost)
   const modeButton = (value: typeof mode, text: string) => (
     <button
       type="button"
@@ -272,15 +278,13 @@ function HoldingEditor({
 
   return (
     <section className="panel" id="holding-editor">
-      <h2>数量・取得額の編集: {holding.name}</h2>
+      <h2>{cash ? `残高の編集: ${holding.name}` : `数量・取得額の編集: ${holding.name}`}</h2>
       <p className="hint">
-        {holding.account_label}・現在の数量 {exact(current.quantity)}・取得額 {exactYen(current.cost)}・平均取得単価{' '}
-        {averageText(holding, current)}
+        {cash
+          ? `${holding.account_label}・現在の残高 ${exactYen(current.cost)}`
+          : `${holding.account_label}・現在の数量 ${exact(current.quantity)}・取得額 ${exactYen(current.cost)}・平均取得単価 ${averageText(holding, current)}`}
       </p>
-      <div className="row wrap">
-        {modeButton('buy', '買い増し分を加算')}
-        {modeButton('total', '合計値を直接編集')}
-      </div>
+      {!cash && <div className="row wrap">{modeButton('buy', '買い増し分を加算')}{modeButton('total', '合計値を直接編集')}</div>}
       <form
         className="grid-form"
         onSubmit={(e) => {
@@ -288,7 +292,12 @@ function HoldingEditor({
           if (next && changed) onSave(next)
         }}
       >
-        {mode === 'buy' ? (
+        {cash ? (
+          <label>
+            残高（円）
+            <AmountInput value={cashAmount} onValueChange={setCashAmount} required />
+          </label>
+        ) : mode === 'buy' ? (
           <>
             <label>
               購入数量（株・口）
@@ -328,18 +337,21 @@ function HoldingEditor({
       {typeof result === 'string' && <p className="error-text">{result}</p>}
       {next && changed && (
         <p>
-          保存後: 数量 {exact(current.quantity)} → {exact(next.quantity)}・取得額 {exactYen(current.cost)} → {exactYen(next.cost)}・平均取得単価{' '}
-          {averageText(holding, next)}
+          {cash
+            ? `保存後: 残高 ${exactYen(current.cost)} → ${exactYen(next.cost)}`
+            : `保存後: 数量 ${exact(current.quantity)} → ${exact(next.quantity)}・取得額 ${exactYen(current.cost)} → ${exactYen(next.cost)}・平均取得単価 ${averageText(holding, next)}`}
         </p>
       )}
       {error && <p className="error-text">{error}</p>}
-      <p className="hint">
-        {mode === 'buy'
-          ? '今回約定した数量と購入金額（手数料を含む受渡金額）を入力すると、今の合計に足して保存します。積立は約定ごとでも、月ごとにまとめてでも入力できます。'
-          : '証券会社の画面に表示されている保有数量と取得金額（簿価）の合計を入力します。'}
-        保存後の合計が証券会社の画面と合っているか確認してください。証券会社 CSV を取り込むと保有銘柄は CSV の内容に置き換わり、ここで編集した値も CSV の値になります。
-      </p>
-      {holding.price?.source === 'broker_csv' && (
+      {!cash && (
+        <p className="hint">
+          {mode === 'buy'
+            ? '今回約定した数量と購入金額（手数料を含む受渡金額）を入力すると、今の合計に足して保存します。積立は約定ごとでも、月ごとにまとめてでも入力できます。'
+            : '証券会社の画面に表示されている保有数量と取得金額（簿価）の合計を入力します。'}
+          保存後の合計が証券会社の画面と合っているか確認してください。証券会社 CSV を取り込むと保有銘柄は CSV の内容に置き換わり、ここで編集した値も CSV の値になります。
+        </p>
+      )}
+      {!cash && holding.price?.source === 'broker_csv' && (
         <p className="hint">
           CSV から取り込んだ評価額は、株価・基準価額を更新するまで、CSV の評価額を数量に合わせて按分した目安になります。「評価額を計算」で最新の価格に更新してください。
         </p>
@@ -362,6 +374,7 @@ export function PortfolioPage() {
   const [editId, setEditId] = useState<string | null>(null)
   // 表の下の編集欄で選んでいる銘柄。表からボタンを外したので、どの銘柄を編集するかはここで選ぶ。
   const [selectedId, setSelectedId] = useState('')
+  const [addKind, setAddKind] = useState<string>('fund')
   // 手入力で追加したあとに入力欄を空に戻すための番号（3 桁区切りの入力欄は form.reset() では消えない）。
   const [addKey, setAddKey] = useState(0)
   const [chart, setChart] = useState<ChartData | null>(null)
@@ -476,7 +489,10 @@ export function PortfolioPage() {
             expected_cost_total: target.cost_total_exact,
           }),
         }),
-      () => `${target.name} を数量 ${exact(totals.quantity)}・取得額 ${exactYen(totals.cost)} に更新しました`,
+      () =>
+        target.kind === 'cash'
+          ? `${target.name} の残高を ${exactYen(totals.cost)} に更新しました`
+          : `${target.name} を数量 ${exact(totals.quantity)}・取得額 ${exactYen(totals.cost)} に更新しました`,
     )
     if (ok) setEditId(null)
     // After a conflict the editor starts over from the latest totals.
@@ -524,30 +540,35 @@ export function PortfolioPage() {
 
   const addHolding = (form: HTMLFormElement) => {
     const data = new FormData(form)
-    const totals = { quantity: numberField(data, 'quantity'), cost: numberField(data, 'cost_total') }
+    const kind = String(data.get('kind'))
+    const cash = kind === 'cash'
+    const totals = cash
+      ? { quantity: 1, cost: numberField(data, 'cash_amount') }
+      : { quantity: numberField(data, 'quantity'), cost: numberField(data, 'cost_total') }
     const problem = totalsProblem(totals)
     if (problem) {
       setMessage('')
       setError(problem)
       return
     }
-    const price = numberField(data, 'price')
+    const price = cash ? null : numberField(data, 'price')
     run(async () => {
       const v = await api<PortfolioView>('/api/portfolio/holdings', {
         method: 'POST',
         body: json({
           action: 'add',
           account: data.get('account'),
-          kind: data.get('kind'),
-          code: data.get('code') || '',
+          kind,
+          code: cash ? '' : data.get('code') || '',
           name: data.get('name'),
-          quantity: totals.quantity,
+          quantity: cash ? undefined : totals.quantity,
           cost_total: totals.cost,
-          price: price > 0 ? price : null,
+          price: price !== null && price > 0 ? price : null,
         }),
       })
       // 3 桁区切りの入力欄は form.reset() では空にならないので、フォームごと作り直す。
       setAddKey((n) => n + 1)
+      setAddKind('fund')
       return v
     }, () => '追加しました')
   }
@@ -694,7 +715,7 @@ export function PortfolioPage() {
                 <th>口座</th>
                 <th className="name">銘柄</th>
                 <th className="num">数量</th>
-                <th className="num">取得額</th>
+                <th className="num">取得額・残高</th>
                 <th className="num">評価額</th>
                 <th className="num">損益</th>
                 <th>価格</th>
@@ -709,12 +730,12 @@ export function PortfolioPage() {
                     {h.name}
                     {h.code && <small> ({h.code})</small>}
                   </td>
-                  <td className="num">{h.quantity.toLocaleString('ja-JP')}</td>
+                  <td className="num">{h.kind === 'cash' ? '—' : h.quantity.toLocaleString('ja-JP')}</td>
                   <td className="num">{yen(h.cost_total)}</td>
                   <td className="num">{yen(h.value)}</td>
                   <td className={`num ${h.gain !== null && h.gain < 0 ? 'neg' : 'pos'}`}>
-                    {yen(h.gain)}
-                    <span className="rate">{gainRate(h.gain, h.cost_total)}</span>
+                    {h.kind === 'cash' ? '—' : yen(h.gain)}
+                    {h.kind !== 'cash' && <span className="rate">{gainRate(h.gain, h.cost_total)}</span>}
                   </td>
                   <td>
                     <PriceCell holding={h} />
@@ -939,7 +960,7 @@ export function PortfolioPage() {
           </label>
         </div>
         <p className="hint warn-text">
-          取り込むと保有銘柄は CSV の内容に置き換わります（手で編集した数量・取得額も CSV の値になります）。
+          取り込むと保有銘柄は CSV の内容に置き換わります（手入力した現金・預金も削除され、数量・取得額も CSV の値になります）。
         </p>
         <details className="hint">
           <summary>CSV 取り込みの使い方</summary>
@@ -959,13 +980,25 @@ export function PortfolioPage() {
               addHolding(e.currentTarget)
             }}
           >
-            <select name="account">{ACCOUNTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
-            <select name="kind">{KINDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
-            <input name="code" placeholder="証券コード・ティッカー（任意）" />
+            <select name="kind" value={addKind} onChange={(e) => setAddKind(e.target.value)}>
+              {KINDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            {addKind === 'cash' ? (
+              <select name="account"><option value="cash">現金・預金</option></select>
+            ) : (
+              <select name="account">{ACCOUNTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
+            )}
+            {addKind !== 'cash' && <input name="code" placeholder="証券コード・ティッカー（任意）" />}
             <input name="name" placeholder="銘柄名" required />
-            <AmountInput name="quantity" placeholder="数量（株・口）" required />
-            <AmountInput name="cost_total" placeholder="取得額（円）" required />
-            <AmountInput name="price" placeholder="現在値（投信は1万口あたり）" />
+            {addKind === 'cash' ? (
+              <AmountInput name="cash_amount" placeholder="現金残高（円）" required />
+            ) : (
+              <>
+                <AmountInput name="quantity" placeholder="数量（株・口）" required />
+                <AmountInput name="cost_total" placeholder="取得額（円）" required />
+                <AmountInput name="price" placeholder="現在値（投信は1万口あたり）" />
+              </>
+            )}
             <button className="button" disabled={busy}>
               追加
             </button>

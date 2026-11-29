@@ -67,14 +67,17 @@ class UpdateHoldingParams(BaseModel):
         ge=0,
         le=MAX_QUANTITY,
         allow_inf_nan=False,
-        description="株数、または投資信託の口数の合計。update で買い増しを反映するときは、買い増し分を足した後の合計",
+        description=(
+            "株数・投資信託の口数の合計（現金・預金は 1）。update で買い増しを反映するときは、"
+            "買い増し分を足した後の合計"
+        ),
     )
     cost_total: float | None = Field(
         default=None,
         ge=0,
         le=MAX_YEN,
         allow_inf_nan=False,
-        description="取得金額の合計（円）。update で買い増しを反映するときは、購入金額を足した後の合計",
+        description="取得額または現金・預金の残高（円）。update で買い増しを反映するときは、購入金額を足した後の合計",
     )
     # The expected values are only compared with what is stored, never saved, so the storage limits do not apply
     # to them: a holding saved before those limits existed has to stay editable to a value within them.
@@ -152,14 +155,20 @@ def _apply_holding_update(portfolio: Portfolio, p: UpdateHoldingParams) -> dict:
     """Changes ``portfolio`` in place. Every error is returned before anything is changed."""
     price_date = (p.price_date or market_today()).isoformat()
     if p.action == "add":
-        if not (p.account and p.kind and p.name and p.quantity is not None and p.cost_total is not None):
-            return {"error": "add には account・kind・name・quantity・cost_total が必要です"}
+        if not (
+            p.account
+            and p.kind
+            and p.name
+            and p.cost_total is not None
+            and (p.quantity is not None or p.kind == "cash")
+        ):
+            return {"error": "add には account・kind・name・cost_total と、現金・預金以外は quantity が必要です"}
         holding = Holding(
             account=p.account,
             kind=p.kind,
             code=p.code or "",
             name=p.name,
-            quantity=p.quantity,
+            quantity=1 if p.kind == "cash" else p.quantity,
             cost_total=p.cost_total,
         )
         if p.price:
@@ -204,6 +213,11 @@ def _apply_holding_update(portfolio: Portfolio, p: UpdateHoldingParams) -> dict:
             target.price = None
     if p.price:
         target.apply_price(Price(value=p.price, date=price_date, source=p.price_source))
+    if target.kind == "cash":
+        target.quantity = 1
+        target.price = None
+        target.valuation_yen = None
+        target.fund = None
     return {"ok": True, "id": target.id}
 
 
@@ -278,7 +292,8 @@ def build_tools(ctx: AppContext) -> list[ToolSpec]:
     @define_tool(
         name="update_holding",
         description="保有銘柄を追加・更新・削除する。利用者が明確に頼んだときだけ使う。"
-        "積立・買い増しを反映するときは、quantity・cost_total に購入分を足した後の合計を渡す。",
+        "現金・預金は quantity を 1、cost_total に残高を指定する。積立・買い増しを反映するときは、"
+        "quantity・cost_total に購入分を足した後の合計を渡す。",
     )
     def update_holding(params: UpdateHoldingParams) -> dict:
         return apply_holding_update(ctx, params)

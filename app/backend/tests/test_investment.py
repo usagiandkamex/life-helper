@@ -73,6 +73,26 @@ def test_market_value_and_summary():
     assert s["holdings"][0]["gain"] == 50_000
 
 
+def test_cash_holding_uses_its_balance_without_a_price():
+    cash = Holding(
+        account="cash",
+        kind="cash",
+        name="普通預金",
+        quantity=500_000,
+        cost_total=500_000,
+        price=Price(value=1, date="2026-09-24", source="manual"),
+        valuation_yen=1,
+    )
+    summary = summarize(Portfolio(holdings=[cash]), today=date(2026, 9, 25))
+    holding = summary["holdings"][0]
+
+    assert cash.quantity == 1 and cash.market_value() == Decimal("500000")
+    assert holding["price"] is None and holding["value"] == holding["cost_total"] == 500_000
+    assert holding["gain"] == 0 and not summary["missing_prices"] and not summary["stale_prices"]
+    assert summary["allocation"] == {"cash": 1.0}
+    assert summary["accounts"]["cash"]["label"] == "現金・預金"
+
+
 def test_apply_price_only_when_newer():
     h = Holding(account="tokutei", kind="stock", name="x", quantity=1, cost_total=1, valuation_yen=500)
     h.price = Price(value=500, date="2026-09-24", source="broker_csv")
@@ -258,6 +278,38 @@ def test_portfolio_api_import_refresh_and_holdings(client, ctx, settings):
     ).json()
     assert any(x["account"] == "ideco" for x in added["holdings"])
     assert client.post("/api/portfolio/holdings", json={"action": "delete", "id": "nope"}, headers=h).status_code == 400
+
+
+def test_portfolio_api_adds_and_updates_cash_without_a_quantity_or_price(client, ctx):
+    headers = {"x-csrf-token": sign_in(client, ctx)}
+    added = client.post(
+        "/api/portfolio/holdings",
+        json={
+            "action": "add",
+            "account": "cash",
+            "kind": "cash",
+            "name": "普通預金",
+            "cost_total": 600_000,
+            "price": 1,
+        },
+        headers=headers,
+    )
+    assert added.status_code == 200
+    view = added.json()
+    cash = view["holdings"][0]
+    assert cash["quantity"] == 1 and cash["price"] is None
+    assert (cash["value"], cash["cost_total"], cash["gain"]) == (600_000, 600_000, 0)
+    assert view["total_value"] == view["total_cost"] == 600_000
+    assert not view["missing_prices"]
+
+    updated = client.post(
+        "/api/portfolio/holdings",
+        json={"action": "update", "id": cash["id"], "cost_total": 400_000, "expected_cost_total": 600_000},
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    cash = updated.json()["holdings"][0]
+    assert cash["quantity"] == 1 and (cash["value"], cash["cost_total"]) == (400_000, 400_000)
 
 
 def _yahoo_ready(ctx) -> None:
