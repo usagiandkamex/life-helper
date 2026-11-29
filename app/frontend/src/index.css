@@ -57,7 +57,7 @@
 
   font-family: Roboto, system-ui, -apple-system, 'Segoe UI', 'Hiragino Sans', 'Noto Sans JP', sans-serif;
   color: var(--text);
-  background: var(--bg);
+  background: radial-gradient(ellipse at top left, rgba(220, 235, 221, 0.55), transparent 36rem), var(--bg);
   /* body-large */
   font-size: clamp(0.9375rem, 0.91rem + 0.12vw, 1rem);
   line-height: 1.5;
@@ -372,7 +372,7 @@ fieldset.contents { display: contents; }
 .mobile-only { display: none; }
 
 @media (max-width: 760px) {
-  .content { padding: 0.5rem; }
+  .content { padding: clamp(0.75rem, 3vw, 1.25rem); }
   .topbar { min-height: 56px; gap: 0.5rem; }
   /* 上部タブは押しづらいので、ハンバーガーメニュー（ドロワー）に切り替える */
   .topbar nav { display: none; }
