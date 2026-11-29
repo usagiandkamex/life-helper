@@ -1,3 +1,6 @@
+import { decodeNamedCharacterReference } from 'decode-named-character-reference'
+import { decodeNumericCharacterReference } from 'micromark-util-decode-numeric-character-reference'
+
 type MarkdownNode = {
   type: string
   value?: string
@@ -41,6 +44,25 @@ function isEscaped(source: string, offset: number): boolean {
   return backslashes % 2 === 1
 }
 
+function decodeCharacterReference(
+  raw: string,
+  start: number,
+  offset: number,
+): { end: number; value: string } | undefined {
+  const match = /^&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/.exec(raw.slice(start, offset))
+  if (!match) return
+
+  const reference = match[1]
+  const value = reference.startsWith('#x')
+    ? decodeNumericCharacterReference(reference.slice(2), 16)
+    : reference.startsWith('#')
+      ? decodeNumericCharacterReference(reference.slice(1), 10)
+      : decodeNamedCharacterReference(reference)
+  if (value === false) return
+
+  return { end: start + match[0].length, value }
+}
+
 function sourceOffsetToTextOffset(raw: string, offset: number): number {
   let textOffset = 0
   for (let index = 0; index < offset; index++) {
@@ -51,15 +73,15 @@ function sourceOffsetToTextOffset(raw: string, offset: number): number {
     ) {
       index++
       textOffset++
-    } else if (raw[index] === '&') {
-      const entityEnd = raw.indexOf(';', index + 1)
-      if (entityEnd !== -1 && entityEnd < offset) {
-        index = entityEnd
-        textOffset++
-      } else {
-        textOffset++
-      }
     } else {
+      const characterReference =
+        raw[index] === '&' ? decodeCharacterReference(raw, index, offset) : undefined
+      if (characterReference) {
+        index = characterReference.end - 1
+        textOffset += characterReference.value.length
+        continue
+      }
+
       textOffset += raw.codePointAt(index)! > 0xffff ? 2 : 1
       if (raw.codePointAt(index)! > 0xffff) index++
     }
