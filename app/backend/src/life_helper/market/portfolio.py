@@ -23,8 +23,8 @@ from ..automation.locks import FileLock
 from ..knowledge.store import atomic_write
 from .clock import market_today
 
-Account = Literal["nisa_tsumitate", "nisa_growth", "tokutei", "ippan", "ideco"]
-Kind = Literal["stock", "etf", "reit", "fund"]
+Account = Literal["nisa_tsumitate", "nisa_growth", "tokutei", "ippan", "ideco", "cash"]
+Kind = Literal["stock", "etf", "reit", "fund", "cash"]
 # Fund NAV providers double as price sources, so the screen can show where a NAV came from.
 # mufg_api is retired (its API refuses every request); it stays only so that saved portfolios still load.
 FundProvider = Literal["toushin_lib", "rakuten_csv", "daiwa_csv", "manual", "mufg_api"]
@@ -56,6 +56,7 @@ ACCOUNT_LABELS = {
     "tokutei": "特定口座",
     "ippan": "一般口座",
     "ideco": "iDeCo",
+    "cash": "現金・預金",
 }
 NISA_ACCOUNTS = ("nisa_tsumitate", "nisa_growth")
 TAXABLE_ACCOUNTS = ("tokutei", "ippan")
@@ -202,6 +203,15 @@ class Holding(BaseModel):
         )
         return self
 
+    @model_validator(mode="after")
+    def _cash_has_no_market_price(self) -> Holding:
+        if self.kind == "cash":
+            self.quantity = 1
+            self.price = None
+            self.valuation_yen = None
+            self.fund = None
+        return self
+
     @property
     def price_unit(self) -> Decimal:
         """Units the NAV is quoted for. Only funds use it; stocks are always priced per share."""
@@ -211,6 +221,8 @@ class Holding(BaseModel):
 
     def market_value(self) -> Decimal | None:
         """保有口数 ÷ 価格単位 × 基準価額（株は 株数 × 株価）。Decimal のまま返し、丸めは呼び出し側で行う。"""
+        if self.kind == "cash":
+            return Decimal(str(self.cost_total))
         if self.valuation_yen is not None:
             return Decimal(str(self.valuation_yen))
         if self.price is None:
@@ -220,6 +232,8 @@ class Holding(BaseModel):
 
     def apply_price(self, price: Price) -> bool:
         """Uses ``price`` if it is at least as new as the current one. Returns True when applied."""
+        if self.kind == "cash":
+            return False
         if self.price is not None and self.price.date > price.date and not self._replaces_broker_nav(price):
             return False
         self.price = price
