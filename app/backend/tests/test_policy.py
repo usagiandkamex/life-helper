@@ -387,6 +387,17 @@ def test_system_message_contains_kb_profile_and_rules(kb):
     assert "task" in auto_research and "researcher" in auto_research and "report_result" in auto_research
 
 
+def test_system_message_encourages_personal_and_balanced_responses(kb):
+    msg = build_system_message(kb)
+    assert "目標、好み、制約、以前に決めたこと" in msg
+    assert "同じことを何度も尋ねない" in msg
+    assert "費用・効果・手間・リスク" in msg
+    assert "無理に複数案や長い分析を加えない" in msg
+    assert "結論や要約" in msg and "具体的な次の一歩" in msg
+    assert "判断に役立つ根拠" in msg
+    assert "利用可能な計算・検索・知識ベース・視覚化" in msg
+
+
 @pytest.mark.parametrize("automation", [False, True])
 def test_system_message_encourages_visual_answers(kb, automation):
     msg = build_system_message(kb, automation=automation)
