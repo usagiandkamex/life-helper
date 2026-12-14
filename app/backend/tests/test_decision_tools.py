@@ -87,6 +87,46 @@ async def test_masks_before_sending_and_hides_rpc_errors(ctx):
     assert "secret-example" not in str(result)
 
 
+@pytest.mark.parametrize(
+    "question_list",
+    [
+        [
+            {"name": number, "kind": "boolean", "instructions": "check"}
+            for number in ("4111111111111111", "5555555555554444")
+        ],
+        [
+            {
+                "name": "choice",
+                "kind": "choice",
+                "instructions": "check",
+                "options": [
+                    {"value": number, "description": "check"} for number in ("4111111111111111", "5555555555554444")
+                ],
+            }
+        ],
+        [
+            {
+                "name": "score",
+                "kind": "score",
+                "instructions": "check",
+                "levels": [
+                    {"label": number, "description": "check"} for number in ("4111111111111111", "5555555555554444")
+                ],
+            }
+        ],
+        [{"name": "4111111111111111", "kind": "boolean", "instructions": "check"}],
+    ],
+)
+async def test_rejects_identifiers_invalid_after_redaction(ctx, question_list):
+    manager = SimpleNamespace(ctx=ctx, client=AsyncMock())
+    tool = build_decision_tools(manager)[1].tool
+
+    result = await invoke(tool, {"context": "check", "questions": question_list})
+
+    assert "error" in result
+    manager.client.assert_not_awaited()
+
+
 async def test_model_discovery_is_separate_and_unavailable_is_not_empty(ctx):
     model = SimpleNamespace(to_dict=lambda: {"id": "decision", "limits": {"maxQuestions": 32}})
     listing = AsyncMock(return_value=SimpleNamespace(decision_models=[model]))

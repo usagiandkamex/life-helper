@@ -99,7 +99,6 @@ def build_decision_tools(manager: CopilotManager) -> list[ToolSpec]:
     )
     async def ask_decision_model(params: DecisionParams) -> dict:
         try:
-            client, _ = await manager.client()
 
             def clean(value):
                 if isinstance(value, str):
@@ -110,14 +109,14 @@ def build_decision_tools(manager: CopilotManager) -> list[ToolSpec]:
                     return {key: clean(item) for key, item in value.items()}
                 return value
 
-            request = clean(
-                {
-                    "context": {"kind": "text", "text": params.context},
-                    "questions": [question.model_dump(exclude_none=True) for question in params.questions],
-                    **({"model": params.model} if params.model else {}),
-                    "timeoutMs": 30000,
-                }
-            )
+            sanitized = DecisionParams.model_validate(clean(params.model_dump(exclude_none=True)))
+            request = {
+                "context": {"kind": "text", "text": sanitized.context},
+                "questions": [question.model_dump(exclude_none=True) for question in sanitized.questions],
+                **({"model": sanitized.model} if sanitized.model else {}),
+                "timeoutMs": 30000,
+            }
+            client, _ = await manager.client()
             result = await client.rpc.decisions.ask(DecisionsAskRequest.from_dict(request), timeout=35)
             return manager.ctx.masker.mask(result.to_dict())
         except Exception:  # noqa: BLE001
