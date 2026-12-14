@@ -437,11 +437,7 @@ async def test_timeout_keeps_the_partial_answer(auto_env, monkeypatch):
         for handler in list(session.handlers):
             handler(SimpleNamespace(data=AssistantUsageData(model="gpt-5-mini")))
             for chunk in ("途中まで", "書きました"):
-                handler(
-                    SimpleNamespace(
-                        data=AssistantMessageDeltaData(delta_content=chunk, message_id="m", parent_tool_call_id=None)
-                    )
-                )
+                handler(SimpleNamespace(data=AssistantMessageDeltaData(delta_content=chunk, message_id="m")))
         raise TimeoutError
 
     monkeypatch.setattr(FakeAutoSession, "send", stream_then_timeout)
@@ -470,13 +466,7 @@ async def test_successful_follow_up_stream_is_not_kept_as_partial(auto_env, monk
             # finishing a message, so that leftover text must not become the run's result.
             for handler in list(session.handlers):
                 handler(SimpleNamespace(data=AssistantUsageData(model="gpt-5-mini")))
-                handler(
-                    SimpleNamespace(
-                        data=AssistantMessageDeltaData(
-                            delta_content="報告します", message_id="f", parent_tool_call_id=None
-                        )
-                    )
-                )
+                handler(SimpleNamespace(data=AssistantMessageDeltaData(delta_content="報告します", message_id="f")))
             report = next(s.tool for s in manager.extra_tools if s.tool.name == "report_result")
             await report.handler(ToolInvocation(arguments={"summary": "要約", "notify": False}))
         for handler in list(session.handlers):
@@ -500,11 +490,7 @@ async def test_progress_is_kept_when_the_run_is_cut_off(auto_env, monkeypatch):
         manager.prompts.append(prompt)
         for handler in list(session.handlers):
             handler(SimpleNamespace(data=AssistantUsageData(model="gpt-5-mini")))
-            handler(
-                SimpleNamespace(
-                    data=AssistantMessageDeltaData(delta_content="途中まで", message_id="m", parent_tool_call_id=None)
-                )
-            )
+            handler(SimpleNamespace(data=AssistantMessageDeltaData(delta_content="途中まで", message_id="m")))
         streamed.set()
         await asyncio.sleep(3600)
 
@@ -547,11 +533,7 @@ async def test_progress_leaves_out_an_unfinished_follow_up(auto_env, monkeypatch
         for handler in list(session.handlers):
             handler(SimpleNamespace(data=AssistantUsageData(model="gpt-5-mini")))
             handler(SimpleNamespace(data=AssistantMessageData(content="報告を試みます", message_id="f1")))
-            handler(
-                SimpleNamespace(
-                    data=AssistantMessageDeltaData(delta_content="報告しま", message_id="f2", parent_tool_call_id=None)
-                )
-            )
+            handler(SimpleNamespace(data=AssistantMessageDeltaData(delta_content="報告しま", message_id="f2")))
         in_follow_up.set()
         await asyncio.sleep(3600)
 
@@ -584,11 +566,7 @@ async def test_finished_result_replaces_the_progress(auto_env, monkeypatch):
 
     async def slow_send(session, prompt):
         for handler in list(session.handlers):
-            handler(
-                SimpleNamespace(
-                    data=AssistantMessageDeltaData(delta_content="途中", message_id="m", parent_tool_call_id=None)
-                )
-            )
+            handler(SimpleNamespace(data=AssistantMessageDeltaData(delta_content="途中", message_id="m")))
         await asyncio.sleep(0.1)  # long enough for checkpoints to be written
         await original_send(session, prompt)
 
@@ -657,11 +635,7 @@ async def test_retry_clears_the_progress_of_the_failed_attempt(auto_env, monkeyp
         manager.prompts.append(prompt)
         if len(manager.prompts) == 1:
             for handler in list(session.handlers):
-                handler(
-                    SimpleNamespace(
-                        data=AssistantMessageDeltaData(delta_content="失敗前", message_id="m", parent_tool_call_id=None)
-                    )
-                )
+                handler(SimpleNamespace(data=AssistantMessageDeltaData(delta_content="失敗前", message_id="m")))
             await real_sleep(0.1)  # checkpointed before the failure
             raise RuntimeError("boom")
         retrying.set()

@@ -376,17 +376,17 @@ class FakeClient:
         self.deleted: list[str] = []
         self.options: list[dict] = []
 
-    async def create_session(self, session_id, **options):
+    async def create_session(self, session_id, *, interaction=None, **options):
         self.created.append(session_id)
-        self.options.append(options)
+        self.options.append(options | {"interaction": interaction})
         (self.base_dir / "session-state" / session_id).mkdir(parents=True, exist_ok=True)
         return FakeSession()
 
-    async def resume_session(self, session_id, **options):
+    async def resume_session(self, session_id, *, interaction=None, **options):
         if self.fail_resume:
             raise RuntimeError("corrupted")
         self.resumed.append(session_id)
-        self.options.append(options)
+        self.options.append(options | {"interaction": interaction})
         return FakeSession()
 
     async def delete_session(self, session_id):
@@ -414,7 +414,7 @@ async def test_manager_resume_only_when_state_exists_and_delete_is_verified(ctx,
     # No stored state: resume=True falls back to creating the session.
     await manager.open_session("c1", model="auto", resume=True)
     assert fake_client.created == ["c1"] and fake_client.resumed == []
-    assert callable(fake_client.options[0]["on_user_input_request"])
+    assert callable(fake_client.options[0]["interaction"]["on_user_input_request"])
     await manager.close_session("c1")
     # Stored state exists: resume is used.
     await manager.open_session("c1", model="auto", resume=True)
@@ -1201,6 +1201,412 @@ def test_message_times_come_from_the_session_events(client, ctx):
     assert map_event(delta, masker) == {"type": "delta", "text": "回"}
 
 
+def test_generated_image_events_and_history_hide_the_saved_path(client, ctx, tmp_path):
+    from life_helper.copilot_integration.events import history_from_events, map_event
+    from life_helper.security import SecretMasker
+
+    conversation_id = "conversation-id"
+    saved_to = f"/copilot/session-state/{conversation_id}/images/generated.png"
+    events = [
+        SimpleNamespace(
+            data=ToolExecutionStartData(
+                tool_call_id="image-1", tool_name="image_generation", arguments={"prompt": "図"}
+            )
+        ),
+        SimpleNamespace(
+            data=ToolExecutionCompleteData(
+                tool_call_id="image-1",
+                success=True,
+                result=ToolExecutionCompleteResult(content=f"saved_to: {saved_to}"),
+            )
+        ),
+    ]
+    masker = SecretMasker([])
+    mapped = map_event(events[1], masker, conversation_id, "image_generation")
+    assert mapped["result"] == "画像を生成しました"
+    assert mapped["image"] == {
+        "url": f"/api/conversations/{conversation_id}/images/generated.png",
+        "alt": "AI が生成した画像",
+    }
+    assert saved_to not in str(mapped)
+    assert history_from_events(events, masker, conversation_id) == [
+        {
+            "role": "tool",
+            "name": "image_generation",
+            "args": '{"prompt": "図"}',
+            "image": mapped["image"],
+        }
+    ]
+    from life_helper.copilot_integration.turns import Turn
+
+    mapped_turn = Turn(id="mapped-turn", conversation_id=conversation_id)
+    ctx.turns._handle_event(mapped_turn, events[0])
+    ctx.turns._handle_event(mapped_turn, events[1])
+    assert mapped_turn.events[-1]["image"] == mapped["image"]
+
+    fake = install_fake(ctx, AttachmentSession(events=events))
+    fake.base_dir = tmp_path / "copilot"
+    csrf = sign_in(client, ctx)
+    conv = client.post("/api/conversations", json={}, headers={"x-csrf-token": csrf}).json()
+    ctx.extras["conversations"].update(conv["id"], started=True)
+    fake.session.events = [
+        SimpleNamespace(
+            data=ToolExecutionStartData(
+                tool_call_id="image-1", tool_name="image_generation", arguments={"prompt": "図"}
+            )
+        ),
+        SimpleNamespace(
+            data=ToolExecutionCompleteData(
+                tool_call_id="image-1",
+                success=True,
+                result=ToolExecutionCompleteResult(
+                    content=f"saved_to: {fake.base_dir}/session-state/{conv['id']}/images/generated.png"
+                ),
+            )
+        ),
+    ]
+    image = fake.base_dir / "session-state" / conv["id"] / "images" / "generated.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(PNG)
+
+    response = client.get(
+        f"/api/conversations/{conv['id']}/images/generated.png",
+        headers={"x-csrf-token": csrf},
+    )
+    assert response.status_code == 200 and response.content == PNG
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    active_turn = Turn(
+        id="live-turn",
+        conversation_id=conv["id"],
+        historical_image_urls={f"/api/conversations/{conv['id']}/images/generated.png"},
+        events=[
+            {
+                "type": "tool_end",
+                "image": mapped["image"] | {"url": f"/api/conversations/{conv['id']}/images/generated.png"},
+            }
+        ],
+    )
+    active_turn.image_history_ready.set()
+    ctx.turns._turns[active_turn.id] = active_turn
+    ctx.turns._busy[conv["id"]] = active_turn.id
+    live_response = client.get(
+        f"/api/conversations/{conv['id']}/images/generated.png",
+        headers={"x-csrf-token": csrf},
+    )
+    assert live_response.status_code == 200 and live_response.content == PNG
+    ctx.turns._busy.pop(conv["id"])
+    ctx.turns._turns.pop(active_turn.id)
+    assert (
+        client.get(
+            f"/api/conversations/{conv['id']}/images/missing.png",
+            headers={"x-csrf-token": csrf},
+        ).status_code
+        == 404
+    )
+
+
+@pytest.mark.parametrize(
+    "saved_to",
+    [
+        "/srv/life helper/session-state/cid/images/generated.png",
+        "`/srv/life helper/session-state/cid/images/generated.png`",
+        "'/srv/life helper/session-state/cid/images/generated.png'",
+        '"/srv/life helper/session-state/cid/images/generated.png"',
+    ],
+)
+def test_generated_image_path_parser_preserves_spaces(saved_to):
+    from life_helper.copilot_integration.events import extract_generated_image
+
+    image = extract_generated_image(f"saved_to: {saved_to}\n", "cid")
+    assert image == {
+        "url": "/api/conversations/cid/images/generated.png",
+        "alt": "AI が生成した画像",
+    }
+
+
+async def test_previous_generated_image_available_during_next_turn(ctx, tmp_path):
+    from fastapi import HTTPException
+
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import conversation_generated_image
+
+    init_core(ctx)
+    init_chat(ctx)
+    conv = ctx.extras["conversations"].create("", "auto")
+    ctx.extras["conversations"].update(conv.id, started=True)
+    image_dir = tmp_path / "session-state" / conv.id / "images"
+    image_dir.mkdir(parents=True)
+    for name in ("first.png", "second.png", "unreferenced.png"):
+        (image_dir / name).write_bytes(PNG)
+
+    def image_events(name, call_id):
+        return [
+            SimpleNamespace(data=ToolExecutionStartData(tool_call_id=call_id, tool_name="image_generation")),
+            SimpleNamespace(
+                data=ToolExecutionCompleteData(
+                    tool_call_id=call_id,
+                    success=True,
+                    result=ToolExecutionCompleteResult(content=f"saved_to: {image_dir / name}"),
+                )
+            ),
+        ]
+
+    reading = asyncio.Event()
+    finish_read = asyncio.Event()
+    answering = asyncio.Event()
+    finish_answer = asyncio.Event()
+
+    class ImageSession(FakeSession):
+        history = []
+        reads = 0
+
+        async def get_events(self):
+            assert not answering.is_set()
+            self.reads += 1
+            reading.set()
+            await finish_read.wait()
+            return self.history
+
+        async def answer(self, prompt):
+            events = image_events("first.png" if prompt == "one" else "second.png", prompt)
+            for event in events:
+                self._fire(event.data)
+            self.history.extend(events)
+            if prompt == "two":
+                answering.set()
+                await finish_answer.wait()
+
+    session = ImageSession()
+    session.history = image_events("first.png", "prior")
+    fake = install_fake(ctx, session)
+    fake.base_dir = tmp_path
+    first = await ctx.turns.start(conv.id, "one", "auto")
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        pending = asyncio.create_task(conversation_generated_image(conv.id, "first.png", user=None, ctx=ctx))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        finish_read.set()
+        assert (await asyncio.wait_for(pending, timeout=5)).body == PNG
+        await asyncio.wait_for(first.task, timeout=5)
+
+        second = await ctx.turns.start(conv.id, "two", "auto")
+        await asyncio.wait_for(answering.wait(), timeout=5)
+        for name in ("first.png", "second.png"):
+            response = await conversation_generated_image(conv.id, name, user=None, ctx=ctx)
+            assert response.body == PNG
+        with pytest.raises(HTTPException) as error:
+            await conversation_generated_image(conv.id, "unreferenced.png", user=None, ctx=ctx)
+        assert error.value.status_code == 404
+        assert session.reads == 1
+    finally:
+        finish_read.set()
+        finish_answer.set()
+        if first.task and not first.task.done():
+            await asyncio.wait_for(first.task, timeout=5)
+        second_id = ctx.turns.active_turn_id(conv.id)
+        second = ctx.turns.get(second_id) if second_id else None
+        if second and second.task and not second.task.done():
+            await asyncio.wait_for(second.task, timeout=5)
+
+
+async def test_shared_history_restores_generated_image_cache(ctx, tmp_path):
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import conversation_generated_image, conversation_messages
+
+    init_core(ctx)
+    init_chat(ctx)
+    conv = ctx.extras["conversations"].create("", "auto")
+    ctx.extras["conversations"].update(conv.id, started=True)
+    image_dir = tmp_path / "session-state" / conv.id / "images"
+    image_dir.mkdir(parents=True)
+    (image_dir / "first.png").write_bytes(PNG)
+
+    class HistorySession(FakeSession):
+        reads = 0
+
+        async def get_events(self):
+            self.reads += 1
+            return [
+                SimpleNamespace(data=ToolExecutionStartData(tool_call_id="img", tool_name="image_generation")),
+                SimpleNamespace(
+                    data=ToolExecutionCompleteData(
+                        tool_call_id="img",
+                        success=True,
+                        result=ToolExecutionCompleteResult(content=f"saved_to: {image_dir / 'first.png'}"),
+                    )
+                ),
+            ]
+
+    session = HistorySession()
+    fake = install_fake(ctx, session)
+    fake.base_dir = tmp_path
+    await conversation_messages(conv.id, user=None, ctx=ctx)
+    assert ctx.turns.image_history_loaded(conv.id)
+    assert (await conversation_generated_image(conv.id, "first.png", user=None, ctx=ctx)).body == PNG
+    assert session.reads == 1
+    turn = await ctx.turns.start(conv.id, "next", "auto")
+    await asyncio.wait_for(turn.task, timeout=5)
+    assert session.reads == 1
+
+
+async def test_image_history_failure_does_not_fail_reply_and_retries(ctx, tmp_path):
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import conversation_generated_image
+
+    init_core(ctx)
+    init_chat(ctx)
+    conv = ctx.extras["conversations"].create("", "auto")
+    ctx.extras["conversations"].update(conv.id, started=True)
+    image_dir = tmp_path / "session-state" / conv.id / "images"
+    image_dir.mkdir(parents=True)
+    (image_dir / "first.png").write_bytes(PNG)
+
+    class BrokenHistorySession(FakeSession):
+        reads = 0
+
+        async def get_events(self):
+            self.reads += 1
+            if self.reads == 1:
+                raise RuntimeError("history unavailable")
+            return [
+                SimpleNamespace(data=ToolExecutionStartData(tool_call_id="img", tool_name="image_generation")),
+                SimpleNamespace(
+                    data=ToolExecutionCompleteData(
+                        tool_call_id="img",
+                        success=True,
+                        result=ToolExecutionCompleteResult(content=f"saved_to: {image_dir / 'first.png'}"),
+                    )
+                ),
+            ]
+
+    session = BrokenHistorySession()
+    fake = install_fake(ctx, session)
+    fake.base_dir = tmp_path
+    turn = await ctx.turns.start(conv.id, "first", "auto")
+    await asyncio.wait_for(turn.task, timeout=5)
+    assert not any(event["type"] == "error" for event in turn.events)
+    assert not ctx.turns.image_history_loaded(conv.id)
+    assert (await conversation_generated_image(conv.id, "first.png", user=None, ctx=ctx)).body == PNG
+    assert session.reads == 2
+    assert ctx.turns.image_history_loaded(conv.id)
+
+
+async def test_aborting_turn_cancels_image_history_restore(ctx):
+    from life_helper.bootstrap import init_chat, init_core
+
+    init_core(ctx)
+    init_chat(ctx)
+    conv = ctx.extras["conversations"].create("", "auto")
+    ctx.extras["conversations"].update(conv.id, started=True)
+    reading = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class PendingHistorySession(FakeSession):
+        async def get_events(self):
+            reading.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    session = PendingHistorySession()
+    install_fake(ctx, session)
+    turn = await ctx.turns.start(conv.id, "do not send", "auto")
+    await asyncio.wait_for(reading.wait(), timeout=5)
+    assert await ctx.turns.abort(turn.id)
+    await asyncio.wait_for(turn.task, timeout=5)
+    assert cancelled.is_set()
+    assert session.prompts == []
+    assert not ctx.turns.image_history_loaded(conv.id)
+
+
+async def test_image_history_restore_timeout_does_not_block_reply(ctx, monkeypatch):
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration import turns
+
+    init_core(ctx)
+    init_chat(ctx)
+    conv = ctx.extras["conversations"].create("", "auto")
+    ctx.extras["conversations"].update(conv.id, started=True)
+    monkeypatch.setattr(turns, "IMAGE_HISTORY_TIMEOUT_SECONDS", 0.01)
+    cancelled = asyncio.Event()
+
+    class SlowHistorySession(FakeSession):
+        async def get_events(self):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    session = SlowHistorySession()
+    install_fake(ctx, session)
+    turn = await ctx.turns.start(conv.id, "continue without history", "auto")
+    await asyncio.wait_for(turn.task, timeout=5)
+    assert cancelled.is_set()
+    assert session.prompts == ["continue without history"]
+    assert not any(event["type"] == "error" for event in turn.events)
+    assert not ctx.turns.image_history_loaded(conv.id)
+
+
+async def test_immediate_message_after_idle_gets_a_fresh_image_budget(ctx):
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.turns import Turn
+
+    init_core(ctx)
+    init_chat(ctx)
+    conv = ctx.extras["conversations"].create("", "auto")
+    ctx.turns._loop = asyncio.get_running_loop()
+    policy = SimpleNamespace(
+        image_generations_started=0,
+        resets=0,
+    )
+
+    def begin_answer():
+        policy.image_generations_started = 0
+        policy.resets += 1
+
+    policy.begin_answer = begin_answer
+    turn = Turn(id="turn", conversation_id=conv.id)
+    ctx.turns._turns[turn.id] = turn
+    ctx.turns._busy[conv.id] = turn.id
+
+    class ImmediateAfterIdleSession:
+        def __init__(self):
+            self.handlers = []
+            self.image_count_at_second_send = None
+
+        def on(self, handler):
+            self.handlers.append(handler)
+            return lambda: self.handlers.remove(handler)
+
+        def _fire(self, data):
+            for handler in list(self.handlers):
+                handler(SimpleNamespace(data=data))
+
+        async def send(self, prompt, **_kwargs):
+            if prompt == "first":
+                policy.image_generations_started = 2
+                self._fire(SessionIdleData())
+                assert ctx.turns.add_message(conv.id, "second", "now")
+                return "first-id"
+            self.image_count_at_second_send = policy.image_generations_started
+            self._fire(UserMessageData(content=prompt, message_id="second-id"))
+            self._fire(SessionIdleData())
+            return "second-id"
+
+    session = ImmediateAfterIdleSession()
+    turn.active = SimpleNamespace(session=session, policy=policy)
+    session.on(lambda event: ctx.turns._on_event(turn, event))
+    await ctx.turns._answer(turn, "first")
+    assert session.image_count_at_second_send == 0
+    assert policy.resets == 2
+
+
 @pytest.mark.parametrize(
     ("success", "content", "answer"),
     [
@@ -1251,15 +1657,20 @@ def test_history_only_restores_answered_ask_user_questions(success, content, ans
 
 
 async def test_model_list_reports_vision_support(ctx, tmp_path):
-    from copilot.client import ModelCapabilities, ModelInfo, ModelLimits, ModelSupports
+    from copilot import Model, ModelCapabilities, ModelCapabilitiesLimits, ModelCapabilitiesSupports
 
     from life_helper.copilot_integration.manager import CopilotManager
 
     manager = CopilotManager(ctx, tmp_path / "copilot")
 
-    def info(model_id: str, vision: bool) -> ModelInfo:
-        return ModelInfo(
-            id=model_id, name=model_id.upper(), capabilities=ModelCapabilities(ModelSupports(vision), ModelLimits())
+    def info(model_id: str, vision: bool) -> Model:
+        return Model(
+            id=model_id,
+            name=model_id.upper(),
+            capabilities=ModelCapabilities(
+                supports=ModelCapabilitiesSupports(vision=vision),
+                limits=ModelCapabilitiesLimits(),
+            ),
         )
 
     class Client:
@@ -1594,6 +2005,66 @@ class LateSteeringSession(FakeSession):
         if mode == "immediate":
             await self.worker
         return await super().send(prompt, mode)
+
+
+@pytest.mark.parametrize("read_before_send_returns", [False, True])
+async def test_late_steering_resets_image_budget_before_new_answer(ctx, tmp_path, read_before_send_returns):
+    from life_helper.copilot_integration.policy import ToolPolicy
+
+    policy = ToolPolicy(tmp_path, tmp_path, ctx.masker, allow_image_generation=True)
+    decisions = []
+
+    class ImageBudgetSession(LateSteeringSession):
+        async def send(self, prompt, mode=None):
+            message_id = await super().send(prompt, mode)
+            if mode == "immediate" and read_before_send_returns:
+                await self.worker
+            return message_id
+
+        async def answer(self, prompt):
+            call = {"toolName": "image_generation", "toolArgs": {}}
+            decisions.append([await policy.pre_tool_use(call, {}) for _ in range(3)])
+
+    session = ImageBudgetSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+    fake_open = ctx.copilot.open_session
+
+    async def open_with_policy(*args, **kwargs):
+        active = await fake_open(*args, **kwargs)
+        active.policy = policy
+        return active
+
+    ctx.copilot.open_session = open_with_policy
+    ctx.turns.add_message(conversation_id, "追加の依頼", "now")
+    await asyncio.wait_for(turn.task, timeout=5)
+    assert len(decisions) == 2
+    for answer in decisions:
+        assert answer[:2] == [None, None]
+        assert answer[2]["permissionDecision"] == "deny"
+    assert not any(event["type"] == "error" for event in turn.events)
+
+
+async def test_steering_before_idle_keeps_answer_budget(ctx, tmp_path):
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.policy import ToolPolicy
+    from life_helper.copilot_integration.turns import Turn
+
+    init_core(ctx)
+    init_chat(ctx)
+    ctx.turns._loop = asyncio.get_running_loop()
+    policy = ToolPolicy(tmp_path, tmp_path, ctx.masker, allow_image_generation=True)
+    turn = Turn(id="turn", conversation_id="conversation", active=SimpleNamespace(policy=policy))
+    call = {"toolName": "image_generation", "toolArgs": {}}
+    assert await policy.pre_tool_use(call, {}) is None
+    assert await policy.pre_tool_use(call, {}) is None
+    ctx.turns._handle_event(turn, SimpleNamespace(data=UserMessageData(content="steering")))
+    assert (await policy.pre_tool_use(call, {}))["permissionDecision"] == "deny"
+    ctx.turns._handle_event(turn, SimpleNamespace(data=SessionIdleData()))
+    ctx.turns._handle_event(turn, SimpleNamespace(data=UserMessageData(content="new answer")))
+    assert await policy.pre_tool_use(call, {}) is None
+    assert await policy.pre_tool_use(call, {}) is None
+    ctx.turns._handle_event(turn, SimpleNamespace(data=UserMessageData(content="more steering")))
+    assert (await policy.pre_tool_use(call, {}))["permissionDecision"] == "deny"
 
 
 async def test_message_sent_now_after_the_answer_gets_its_own_answer(ctx):

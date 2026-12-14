@@ -5,10 +5,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import stat
 from dataclasses import asdict
+from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
-from copilot.session_events import AttachmentBlob, SessionBinaryAssetData, UserMessageData
+from copilot.session_events import (
+    AttachmentBlob,
+    SessionBinaryAssetData,
+    UserMessageData,
+)
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
@@ -24,7 +31,7 @@ from .attachments import (
     image_type,
     prepare_attachments,
 )
-from .events import history_from_events, posted_now, subagent_event
+from .events import GENERATED_IMAGE_NAME, history_from_events, posted_now, subagent_event
 from .manager import NoTokenError, SessionStateError
 from .turns import (
     ApprovalNotFoundError,
@@ -155,6 +162,7 @@ async def delete_conversation(
             if conv.started:
                 await ctx.copilot.delete_session(conversation_id)
             ctx.extras["conversations"].delete(conversation_id)
+            ctx.turns.forget_image_history(conversation_id)
     except TurnBusyError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, "the conversation is answering; wait until it finishes") from e
     except NoTokenError as e:
@@ -208,7 +216,9 @@ async def _shared_events(ctx: AppContext, conversation_id: str, model: str) -> l
                     if ctx.extras["conversations"].get(conversation_id) is None:
                         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
                     active = await ctx.copilot.open_session(conversation_id, model=model, resume=True)
-                    return await active.session.get_events()
+                    events = await active.session.get_events()
+                    ctx.turns.restore_image_history(conversation_id, events)
+                    return events
             finally:
                 reads.pop(conversation_id, None)
 
@@ -270,6 +280,99 @@ async def conversation_attachment(
     detected_type = image_type(content)
     if len(content) != asset.byte_length or detected_type is None or detected_type != asset.mime_type:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "attachment not found")
+    return Response(
+        content,
+        media_type=detected_type,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+def _generated_image_file(
+    base_dir: Path, conversation_id: str, filename: str, max_bytes: int
+) -> tuple[bytes, str] | None:
+    if not GENERATED_IMAGE_NAME.fullmatch(filename):
+        return None
+    state_root = base_dir / "session-state"
+    session_dir = state_root / conversation_id
+    image_dir = session_dir / "images"
+    image_path = image_dir / filename
+    try:
+        if state_root.is_symlink() or session_dir.is_symlink() or image_dir.is_symlink() or image_path.is_symlink():
+            return None
+        resolved_state = state_root.resolve(strict=True)
+        resolved_session = session_dir.resolve(strict=True)
+        resolved_images = image_dir.resolve(strict=True)
+        resolved_image = image_path.resolve(strict=True)
+        if (
+            resolved_session.parent != resolved_state
+            or resolved_images.parent != resolved_session
+            or resolved_image.parent != resolved_images
+        ):
+            return None
+        info = resolved_image.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return None
+        content = resolved_image.read_bytes()
+    except OSError:
+        return None
+    detected_type = image_type(content)
+    if not content or detected_type is None or len(content) > max_bytes:
+        return None
+    return content, detected_type
+
+
+@router.get("/conversations/{conversation_id}/images/{filename}")
+async def conversation_generated_image(
+    conversation_id: str,
+    filename: str,
+    user: CurrentUser = Depends(require_user),
+    ctx: AppContext = Depends(get_ctx),
+) -> Response:
+    conv = ctx.extras["conversations"].get(conversation_id)
+    if conv is None or not conv.started:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "image not found")
+    image_url = (
+        f"/api/conversations/{quote(conversation_id, safe='')}/images/{quote(filename, safe='')}"
+        if GENERATED_IMAGE_NAME.fullmatch(filename)
+        else None
+    )
+    active_id = ctx.turns.active_turn_id(conversation_id)
+    active_turn = ctx.turns.get(active_id) if active_id else None
+    if active_turn is not None:
+        await active_turn.image_history_ready.wait()
+        referenced = image_url in active_turn.historical_image_urls
+    elif ctx.turns.image_history_loaded(conversation_id):
+        referenced = image_url in ctx.turns.image_urls(conversation_id)
+    else:
+        try:
+            await _shared_events(ctx, conversation_id, conv.model)
+        except TurnBusyError as e:
+            active_id = ctx.turns.active_turn_id(conversation_id)
+            active_turn = ctx.turns.get(active_id) if active_id else None
+            if active_turn is None:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, "the conversation is answering; wait until it finishes"
+                ) from e
+            await active_turn.image_history_ready.wait()
+            referenced = image_url in active_turn.historical_image_urls
+        except NoTokenError as e:
+            raise _reauth() from e
+        except SessionStateError as e:
+            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e)) from e
+        else:
+            referenced = image_url in ctx.turns.image_urls(conversation_id)
+    if not referenced:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "image not found")
+    file = await asyncio.to_thread(
+        _generated_image_file,
+        ctx.copilot.base_dir,
+        conversation_id,
+        filename,
+        ctx.settings.upload_max_bytes,
+    )
+    if file is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "image not found")
+    content, detected_type = file
     return Response(
         content,
         media_type=detected_type,

@@ -43,7 +43,7 @@ RESEARCH_AGENT_PROMPT = """\
 
 
 def build_research_agent(knowledge_root_posix: str) -> dict[str, Any]:
-    """The ``custom_agents`` entry for the chat session.
+    """The agent definition for the chat session.
 
     ``infer`` is turned off so the runtime never auto-selects this agent straight from the prompt. Such an inferred
     start would skip ``pre_tool_use`` and so escape the per-answer cap, letting more than ``MAX_TASKS_PER_ANSWER``

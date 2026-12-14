@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from copilot import CopilotClient, CopilotSession, ToolSet
+from copilot import CopilotClient, CopilotSession, RuntimeConnection, ToolSet
 
 from ..tools.registry import ToolSpec, build_tools
 from .agents import build_research_agent
@@ -55,11 +54,16 @@ class ActiveSession:
                 logger.warning("failed to release tool resources")
 
 
-def available_toolset(has_skills: bool, subagents: bool = False, allow_user_input: bool = False) -> ToolSet:
+def available_toolset(
+    has_skills: bool, subagents: bool = False, allow_user_input: bool = False, image_generation: bool = False
+) -> ToolSet:
     builtins = [
         t
         for t in ALLOWED_BUILTINS
-        if (t != "skill" or has_skills) and (t != TASK_TOOL or subagents) and (t != "ask_user" or allow_user_input)
+        if (t != "skill" or has_skills)
+        and (t != TASK_TOOL or subagents)
+        and (t != "ask_user" or allow_user_input)
+        and (t != "image_generation" or image_generation)
     ]
     return ToolSet().add_builtin(builtins).add_custom("*")
 
@@ -104,10 +108,12 @@ class CopilotManager:
             self.base_dir.mkdir(parents=True, exist_ok=True)
             client = CopilotClient(
                 mode="empty",
-                github_token=token,
-                base_directory=str(self.base_dir),
-                working_directory=str(settings.copilot_workdir),
-                log_level="warning",
+                github={"token": token},
+                runtime=RuntimeConnection.for_spawned_stdio(
+                    working_directory=str(settings.copilot_workdir),
+                    base_directory=str(self.base_dir),
+                ),
+                observability={"log_level": "warning"},
             )
             await client.start()
             self._client, self._token = client, token
@@ -167,6 +173,7 @@ class CopilotManager:
             # Unattended automations cannot answer an approval card; they follow their own allow_write setting.
             require_approval=not self.automation,
             allow_user_input=not self.automation,
+            allow_image_generation=not self.automation,
             # Chat and automation alike may delegate a self-contained look-up to the read-only research sub-agent
             # (``task``); it runs in the foreground, so delegated tasks are served one at a time. The automation runner
             # waits for its own agent's idle (send_and_wait_own), so a sub-agent's idle does not cut the run short.
@@ -204,22 +211,29 @@ class CopilotManager:
         )
         options: dict[str, Any] = {
             "model": model,
-            "on_permission_request": policy.handle_permission,
-            "hooks": policy.hooks(),
-            "tools": [spec.tool for spec in specs],
-            "available_tools": available_toolset(has_skills, subagents, allow_user_input=not self.automation),
+            "permissions": {"on_request": policy.handle_permission},
+            "hooks": {"handlers": policy.hooks()},
+            "tools": {
+                "definitions": [spec.tool for spec in specs],
+                "available_tools": available_toolset(
+                    has_skills,
+                    subagents,
+                    allow_user_input=not self.automation,
+                    image_generation=not self.automation,
+                ),
+                "image_generation": {"enabled": not self.automation, "save_to_disk": not self.automation},
+            },
             "system_message": {"mode": "append", "content": system_message},
             "working_directory": str(s.knowledge_dir),
-            "streaming": True,
-            "infinite_sessions": {"enabled": True},
-            "enable_skills": has_skills,
+            "events": {"streaming": True, "include_sub_agent_streaming_events": False},
+            "state": {"infinite_sessions": {"enabled": True}},
+            "skills": {"enabled": has_skills},
+            "interaction": {"ask_user_variant": "legacy"},
         }
         if subagents:
-            options["custom_agents"] = [build_research_agent(s.knowledge_dir.resolve().as_posix())]
-            # The sub-agents' own token stream stays out of the answer; their tool calls are still shown.
-            options["include_sub_agent_streaming_events"] = False
+            options["agents"] = {"definitions": [build_research_agent(s.knowledge_dir.resolve().as_posix())]}
         if has_skills:
-            options["skill_directories"] = [str(s.skills_dir)]
+            options["skills"]["directories"] = [str(s.skills_dir)]
         return options
 
     def _user_input_handler(self, conversation_id: str):
@@ -272,11 +286,7 @@ class CopilotManager:
             options = self.session_options(model=model, policy=policy, specs=specs, allow_write=allow_write)
             if not self.automation:
                 input_handler = self._user_input_handler(session_id)
-                # SDK 1.x accepted the callback as a top-level option; current SDKs group it under interaction.
-                if "interaction" in inspect.signature(client.create_session).parameters:
-                    options["interaction"] = {"on_user_input_request": input_handler}
-                else:
-                    options["on_user_input_request"] = input_handler
+                options["interaction"]["on_user_input_request"] = input_handler
             if resume and self.state_exists(session_id):
                 try:
                     session = await client.resume_session(session_id, **options)
