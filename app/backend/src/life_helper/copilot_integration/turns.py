@@ -172,6 +172,7 @@ class Turn:
     # Progress of the answers, from the session's events: how often it went idle, the user messages Copilot has
     # read (message id → idles at that moment) and the first session error. wake is set on each of them.
     idles: int = 0
+    answer_idles: int = 0
     read: dict[str, int] = field(default_factory=dict)
     error: str | None = None
     tool_names: dict[str, str] = field(default_factory=dict)
@@ -583,6 +584,7 @@ class TurnManager:
             return
         # Each answer (the first one and every 「あとで送信」 after it) gets its own budget of research sub-agents.
         turn.active.policy.begin_answer()
+        turn.answer_idles = turn.idles
         session = turn.active.session
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout_seconds
@@ -596,13 +598,12 @@ class TurnManager:
         steering: list[FollowUp] = []
         while True:
             if turn.idles > idles and self._next_waiting(turn, "now") is not None:
-                # An immediate message sent after idle starts a new answer, with a fresh per-answer budget.
-                turn.active.policy.begin_answer()
                 idles = turn.idles
             while (extra := self._next_waiting(turn, "now")) is not None:
                 extra.state = "sent"
                 steering.append(extra)
                 extra_prompt, options = extra.take_request()
+                self._begin_answer_after_idle(turn)
                 extra.message_id = await session.send(extra_prompt, mode="immediate", **options)
                 # Its user.message may be handled before send returns.
                 if extra.read_at is None and extra.message_id in turn.read:
@@ -657,6 +658,7 @@ class TurnManager:
 
     def _note_read(self, turn: Turn, data: UserMessageData) -> None:
         """Records a user message Copilot has read and shows it (「すぐに送信」 and 「あとで送信」 alike)."""
+        self._begin_answer_after_idle(turn)
         unread = [m for m in turn.follow_ups if m.state == "sent" and m.read_at is None]
         if data.message_id:
             turn.read[data.message_id] = turn.idles
@@ -668,6 +670,11 @@ class TurnManager:
         if message is not None:
             self._mark_read(turn, message, turn.idles)
         turn.wake.set()
+
+    def _begin_answer_after_idle(self, turn: Turn) -> None:
+        if not turn.stopping and turn.active is not None and turn.idles > turn.answer_idles:
+            turn.active.policy.begin_answer()
+            turn.answer_idles = turn.idles
 
     def _mark_read(self, turn: Turn, message: FollowUp, idles: int) -> None:
         message.read_at = idles

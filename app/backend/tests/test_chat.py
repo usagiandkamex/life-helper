@@ -2007,6 +2007,66 @@ class LateSteeringSession(FakeSession):
         return await super().send(prompt, mode)
 
 
+@pytest.mark.parametrize("read_before_send_returns", [False, True])
+async def test_late_steering_resets_image_budget_before_new_answer(ctx, tmp_path, read_before_send_returns):
+    from life_helper.copilot_integration.policy import ToolPolicy
+
+    policy = ToolPolicy(tmp_path, tmp_path, ctx.masker, allow_image_generation=True)
+    decisions = []
+
+    class ImageBudgetSession(LateSteeringSession):
+        async def send(self, prompt, mode=None):
+            message_id = await super().send(prompt, mode)
+            if mode == "immediate" and read_before_send_returns:
+                await self.worker
+            return message_id
+
+        async def answer(self, prompt):
+            call = {"toolName": "image_generation", "toolArgs": {}}
+            decisions.append([await policy.pre_tool_use(call, {}) for _ in range(3)])
+
+    session = ImageBudgetSession()
+    conversation_id, turn = await start_turn_directly(ctx, session)
+    fake_open = ctx.copilot.open_session
+
+    async def open_with_policy(*args, **kwargs):
+        active = await fake_open(*args, **kwargs)
+        active.policy = policy
+        return active
+
+    ctx.copilot.open_session = open_with_policy
+    ctx.turns.add_message(conversation_id, "追加の依頼", "now")
+    await asyncio.wait_for(turn.task, timeout=5)
+    assert len(decisions) == 2
+    for answer in decisions:
+        assert answer[:2] == [None, None]
+        assert answer[2]["permissionDecision"] == "deny"
+    assert not any(event["type"] == "error" for event in turn.events)
+
+
+async def test_steering_before_idle_keeps_answer_budget(ctx, tmp_path):
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.policy import ToolPolicy
+    from life_helper.copilot_integration.turns import Turn
+
+    init_core(ctx)
+    init_chat(ctx)
+    ctx.turns._loop = asyncio.get_running_loop()
+    policy = ToolPolicy(tmp_path, tmp_path, ctx.masker, allow_image_generation=True)
+    turn = Turn(id="turn", conversation_id="conversation", active=SimpleNamespace(policy=policy))
+    call = {"toolName": "image_generation", "toolArgs": {}}
+    assert await policy.pre_tool_use(call, {}) is None
+    assert await policy.pre_tool_use(call, {}) is None
+    ctx.turns._handle_event(turn, SimpleNamespace(data=UserMessageData(content="steering")))
+    assert (await policy.pre_tool_use(call, {}))["permissionDecision"] == "deny"
+    ctx.turns._handle_event(turn, SimpleNamespace(data=SessionIdleData()))
+    ctx.turns._handle_event(turn, SimpleNamespace(data=UserMessageData(content="new answer")))
+    assert await policy.pre_tool_use(call, {}) is None
+    assert await policy.pre_tool_use(call, {}) is None
+    ctx.turns._handle_event(turn, SimpleNamespace(data=UserMessageData(content="more steering")))
+    assert (await policy.pre_tool_use(call, {}))["permissionDecision"] == "deny"
+
+
 async def test_message_sent_now_after_the_answer_gets_its_own_answer(ctx):
     session = LateSteeringSession(reply="abc")
     conversation_id, turn = await start_turn_directly(ctx, session)
