@@ -3,6 +3,7 @@ import type {
   AttachmentInfo,
   ChartData,
   FollowUpMode,
+  GeneratedImage,
   HistoryMessage,
   Screenshot,
   SentAttachment,
@@ -53,6 +54,7 @@ export type Item =
       subagent?: boolean
       chart?: ChartData
       screenshot?: Screenshot
+      image?: GeneratedImage
     }
   | { kind: 'file_write'; path: string; diff: string }
   | ApprovalItem
@@ -98,6 +100,7 @@ export function applyEvent(
           error: ev.error,
           chart: ev.chart,
           screenshot: ev.screenshot,
+          image: ev.image,
         }
       return next
     }
@@ -172,7 +175,7 @@ export function applyEvent(
 export function fromHistory(messages: HistoryMessage[]): Item[] {
   return messages.map((m, index) =>
     m.role === 'tool'
-      ? { kind: 'tool', name: m.name, args: m.args, success: true, subagent: m.subagent }
+      ? { kind: 'tool', name: m.name, args: m.args, success: true, subagent: m.subagent, image: m.image }
       : m.role === 'user'
         ? { kind: 'user', text: m.content, attachments: m.attachments, at: m.at }
         : m.role === 'input'

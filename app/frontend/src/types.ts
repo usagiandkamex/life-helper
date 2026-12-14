@@ -16,6 +16,8 @@ export type ChartData = { type: string; x: string; series: string[]; data: Recor
 
 export type Screenshot = { url: string }
 
+export type GeneratedImage = { url: string; alt: string }
+
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
 
 // How a message sent while the chat answers is handled: 'now' (すぐに送信) joins the answer in progress,
@@ -30,7 +32,16 @@ export type TurnEvent =
   | { type: 'message'; content: string; at?: string }
   // subagent: a look-up a research sub-agent ran on a delegated theme, not the assistant itself.
   | { type: 'tool_start'; id: string; name: string; args: string; subagent?: boolean }
-  | { type: 'tool_end'; id: string; success: boolean; error: string; result: string; chart?: ChartData; screenshot?: Screenshot }
+  | {
+      type: 'tool_end'
+      id: string
+      success: boolean
+      error: string
+      result: string
+      chart?: ChartData
+      screenshot?: Screenshot
+      image?: GeneratedImage
+    }
   | { type: 'file_write'; path: string; diff: string; approval_id?: string | null }
   | { type: 'approval_request'; id: string; path: string; diff: string }
   | { type: 'approval_result'; id: string; status: Exclude<ApprovalStatus, 'pending'> }
@@ -59,7 +70,7 @@ export type SentAttachment = AttachmentInfo & { index: number }
 export type HistoryMessage =
   | { role: 'user'; content: string; attachments?: AttachmentInfo[]; at?: string }
   | { role: 'assistant'; content: string; at?: string }
-  | { role: 'tool'; name: string; args: string; subagent?: boolean }
+  | { role: 'tool'; name: string; args: string; subagent?: boolean; image?: GeneratedImage }
   | { role: 'input'; question: string; choices: string[]; allow_freeform: boolean; answer: string }
 
 export type FileEntry = { path: string; size: number; modified: string; writable: boolean }

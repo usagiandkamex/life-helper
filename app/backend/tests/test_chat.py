@@ -376,17 +376,17 @@ class FakeClient:
         self.deleted: list[str] = []
         self.options: list[dict] = []
 
-    async def create_session(self, session_id, **options):
+    async def create_session(self, session_id, *, interaction=None, **options):
         self.created.append(session_id)
-        self.options.append(options)
+        self.options.append(options | {"interaction": interaction})
         (self.base_dir / "session-state" / session_id).mkdir(parents=True, exist_ok=True)
         return FakeSession()
 
-    async def resume_session(self, session_id, **options):
+    async def resume_session(self, session_id, *, interaction=None, **options):
         if self.fail_resume:
             raise RuntimeError("corrupted")
         self.resumed.append(session_id)
-        self.options.append(options)
+        self.options.append(options | {"interaction": interaction})
         return FakeSession()
 
     async def delete_session(self, session_id):
@@ -414,7 +414,7 @@ async def test_manager_resume_only_when_state_exists_and_delete_is_verified(ctx,
     # No stored state: resume=True falls back to creating the session.
     await manager.open_session("c1", model="auto", resume=True)
     assert fake_client.created == ["c1"] and fake_client.resumed == []
-    assert callable(fake_client.options[0]["on_user_input_request"])
+    assert callable(fake_client.options[0]["interaction"]["on_user_input_request"])
     await manager.close_session("c1")
     # Stored state exists: resume is used.
     await manager.open_session("c1", model="auto", resume=True)
@@ -1201,6 +1201,105 @@ def test_message_times_come_from_the_session_events(client, ctx):
     assert map_event(delta, masker) == {"type": "delta", "text": "回"}
 
 
+def test_generated_image_events_and_history_hide_the_saved_path(client, ctx, tmp_path):
+    from life_helper.copilot_integration.events import history_from_events, map_event
+    from life_helper.security import SecretMasker
+
+    conversation_id = "conversation-id"
+    saved_to = f"/copilot/session-state/{conversation_id}/images/generated.png"
+    events = [
+        SimpleNamespace(
+            data=ToolExecutionStartData(tool_call_id="image-1", tool_name="image_generation", arguments={"prompt": "図"})
+        ),
+        SimpleNamespace(
+            data=ToolExecutionCompleteData(
+                tool_call_id="image-1",
+                success=True,
+                result=ToolExecutionCompleteResult(content=f"saved_to: {saved_to}"),
+            )
+        ),
+    ]
+    masker = SecretMasker([])
+    mapped = map_event(events[1], masker, conversation_id, "image_generation")
+    assert mapped["result"] == "画像を生成しました"
+    assert mapped["image"] == {
+        "url": f"/api/conversations/{conversation_id}/images/generated.png",
+        "alt": "AI が生成した画像",
+    }
+    assert saved_to not in str(mapped)
+    assert history_from_events(events, masker, conversation_id) == [
+        {
+            "role": "tool",
+            "name": "image_generation",
+            "args": '{"prompt": "図"}',
+            "image": mapped["image"],
+        }
+    ]
+    from life_helper.copilot_integration.turns import Turn
+
+    mapped_turn = Turn(id="mapped-turn", conversation_id=conversation_id)
+    ctx.turns._handle_event(mapped_turn, events[0])
+    ctx.turns._handle_event(mapped_turn, events[1])
+    assert mapped_turn.events[-1]["image"] == mapped["image"]
+
+    fake = install_fake(ctx, AttachmentSession(events=events))
+    fake.base_dir = tmp_path / "copilot"
+    csrf = sign_in(client, ctx)
+    conv = client.post("/api/conversations", json={}, headers={"x-csrf-token": csrf}).json()
+    ctx.extras["conversations"].update(conv["id"], started=True)
+    fake.session.events = [
+        SimpleNamespace(
+            data=ToolExecutionStartData(
+                tool_call_id="image-1", tool_name="image_generation", arguments={"prompt": "図"}
+            )
+        ),
+        SimpleNamespace(
+            data=ToolExecutionCompleteData(
+                tool_call_id="image-1",
+                success=True,
+                result=ToolExecutionCompleteResult(
+                    content=f"saved_to: {fake.base_dir}/session-state/{conv['id']}/images/generated.png"
+                ),
+            )
+        ),
+    ]
+    image = fake.base_dir / "session-state" / conv["id"] / "images" / "generated.png"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(PNG)
+
+    response = client.get(
+        f"/api/conversations/{conv['id']}/images/generated.png",
+        headers={"x-csrf-token": csrf},
+    )
+    assert response.status_code == 200 and response.content == PNG
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    active_turn = Turn(
+        id="live-turn",
+        conversation_id=conv["id"],
+        events=[
+            {
+                "type": "tool_end",
+                "image": mapped["image"] | {"url": f"/api/conversations/{conv['id']}/images/generated.png"},
+            }
+        ],
+    )
+    ctx.turns._turns[active_turn.id] = active_turn
+    ctx.turns._busy[conv["id"]] = active_turn.id
+    live_response = client.get(
+        f"/api/conversations/{conv['id']}/images/generated.png",
+        headers={"x-csrf-token": csrf},
+    )
+    assert live_response.status_code == 200 and live_response.content == PNG
+    ctx.turns._busy.pop(conv["id"])
+    ctx.turns._turns.pop(active_turn.id)
+    assert client.get(
+        f"/api/conversations/{conv['id']}/images/missing.png",
+        headers={"x-csrf-token": csrf},
+    ).status_code == 404
+
+
 @pytest.mark.parametrize(
     ("success", "content", "answer"),
     [
@@ -1251,15 +1350,20 @@ def test_history_only_restores_answered_ask_user_questions(success, content, ans
 
 
 async def test_model_list_reports_vision_support(ctx, tmp_path):
-    from copilot.client import ModelCapabilities, ModelInfo, ModelLimits, ModelSupports
+    from copilot import Model, ModelCapabilities, ModelCapabilitiesLimits, ModelCapabilitiesSupports
 
     from life_helper.copilot_integration.manager import CopilotManager
 
     manager = CopilotManager(ctx, tmp_path / "copilot")
 
-    def info(model_id: str, vision: bool) -> ModelInfo:
-        return ModelInfo(
-            id=model_id, name=model_id.upper(), capabilities=ModelCapabilities(ModelSupports(vision), ModelLimits())
+    def info(model_id: str, vision: bool) -> Model:
+        return Model(
+            id=model_id,
+            name=model_id.upper(),
+            capabilities=ModelCapabilities(
+                supports=ModelCapabilitiesSupports(vision=vision),
+                limits=ModelCapabilitiesLimits(),
+            ),
         )
 
     class Client:

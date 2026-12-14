@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -28,6 +29,8 @@ from .attachments import attached_files
 ARG_PREVIEW_LIMIT = 600
 RESULT_PREVIEW_LIMIT = 1200
 SCREENSHOT_ID = re.compile(r"[0-9a-f]{32}")
+GENERATED_IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}\.(?:png|jpe?g|webp|gif)", re.IGNORECASE)
+SAVED_IMAGE_PATH = re.compile(r"\bsaved_to:\s*[`'\"]?([^\s`'\"]+)", re.IGNORECASE)
 USER_INPUT_QUESTION_LIMIT = 1000
 USER_INPUT_CHOICE_LIMIT = 200
 USER_INPUT_MAX_CHOICES = 20
@@ -81,6 +84,26 @@ def extract_screenshot(result: Any) -> dict | None:
     return {"url": f"/api/browser/screenshots/{shot_id}"}
 
 
+def extract_generated_image(result: Any, conversation_id: str) -> dict | None:
+    """Returns a conversation-scoped URL for a generated image, never the runtime's filesystem path."""
+    data = _as_dict(result)
+    saved_to = data.get("saved_to") if data is not None else None
+    if not isinstance(saved_to, str):
+        text = result if isinstance(result, str) else ""
+        match = SAVED_IMAGE_PATH.search(text)
+        saved_to = match.group(1) if match else None
+    if not isinstance(saved_to, str):
+        return None
+    path = Path(saved_to.strip().rstrip(".,;:"))
+    filename = path.name
+    if path.parent.name != "images" or not GENERATED_IMAGE_NAME.fullmatch(filename):
+        return None
+    return {
+        "url": f"/api/conversations/{quote(conversation_id, safe='')}/images/{quote(filename, safe='')}",
+        "alt": "AI が生成した画像",
+    }
+
+
 def _as_dict(result: Any) -> dict | None:
     data = result
     if isinstance(result, str):
@@ -132,13 +155,13 @@ async def send_and_wait_own(session: Any, prompt: str) -> None:
         raise failure[0]
 
 
-def map_event(event: Any, masker: SecretMasker) -> dict | None:
+def map_event(event: Any, masker: SecretMasker, conversation_id: str = "", tool_name: str | None = None) -> dict | None:
     data = getattr(event, "data", None)
     sub = subagent_event(event)
     match data:
-        case AssistantMessageDeltaData() if not sub and not data.parent_tool_call_id:
+        case AssistantMessageDeltaData() if not sub and not getattr(data, "parent_tool_call_id", None):
             return {"type": "delta", "text": masker.mask_text(data.delta_content or "")}
-        case AssistantMessageData() if not sub and not data.parent_tool_call_id:
+        case AssistantMessageData() if not sub and not getattr(data, "parent_tool_call_id", None):
             # The deltas carry no time (there is one per token); the answer's bubble is stamped when it is finished.
             return {"type": "message", "content": masker.mask_text(data.content or ""), **posted_at(event)}
         case ToolExecutionStartData():
@@ -159,7 +182,11 @@ def map_event(event: Any, masker: SecretMasker) -> dict | None:
                 "id": data.tool_call_id,
                 "success": bool(data.success),
                 "error": _preview(getattr(data.error, "message", data.error), ARG_PREVIEW_LIMIT, masker),
-                "result": _preview(result, RESULT_PREVIEW_LIMIT, masker),
+                "result": (
+                    ("画像を生成しました" if data.success else "画像を生成できませんでした")
+                    if tool_name == "image_generation"
+                    else _preview(result, RESULT_PREVIEW_LIMIT, masker)
+                ),
             }
             chart = extract_chart(result)
             if chart:
@@ -167,6 +194,10 @@ def map_event(event: Any, masker: SecretMasker) -> dict | None:
             screenshot = extract_screenshot(result)
             if screenshot:
                 event["screenshot"] = screenshot
+            if data.success and tool_name == "image_generation":
+                image = extract_generated_image(result, conversation_id)
+                if image:
+                    event["image"] = image
             return event
         case SessionErrorData() if not sub:
             # A sub-agent's failure is reported to the session's agent as the task result; it can carry on.
@@ -180,6 +211,8 @@ def history_from_events(events: list[Any], masker: SecretMasker, conversation_id
     """Rebuilds a readable transcript (user/assistant messages, tool calls and clarifications) from session events."""
     messages: list[dict] = []
     user_inputs: dict[str, dict] = {}
+    tool_names: dict[str, str] = {}
+    tool_messages: dict[str, dict] = {}
     for event in events:
         data = getattr(event, "data", None)
         # A sub-agent's prompt and report are not the conversation: only its tool calls are shown, like live.
@@ -210,7 +243,7 @@ def history_from_events(events: list[Any], masker: SecretMasker, conversation_id
                 if images or files:
                     message["attachments"] = images + [f | {"name": masker.mask_text(f["name"])} for f in files]
                 messages.append(message)
-            case AssistantMessageData() if not sub and not data.parent_tool_call_id and data.content:
+            case AssistantMessageData() if not sub and not getattr(data, "parent_tool_call_id", None) and data.content:
                 messages.append({"role": "assistant", "content": masker.mask_text(data.content), **posted_at(event)})
             case ToolExecutionStartData():
                 if data.tool_name == "ask_user":
@@ -243,6 +276,8 @@ def history_from_events(events: list[Any], masker: SecretMasker, conversation_id
                 if sub:
                     call["subagent"] = True
                 messages.append(call)
+                tool_names[data.tool_call_id] = data.tool_name
+                tool_messages[data.tool_call_id] = call
             case ToolExecutionCompleteData() if data.tool_call_id in user_inputs:
                 request = user_inputs.pop(data.tool_call_id)
                 if not data.success:
@@ -254,4 +289,12 @@ def history_from_events(events: list[Any], masker: SecretMasker, conversation_id
                     answer = json.dumps(answer, ensure_ascii=False, default=str)
                 if isinstance(answer, str) and answer.strip():
                     messages.append(request | {"answer": masker.mask_text(answer)})
+            case ToolExecutionCompleteData():
+                tool_name = tool_names.pop(data.tool_call_id, None)
+                tool_message = tool_messages.pop(data.tool_call_id, None)
+                if tool_name == "image_generation" and tool_message is not None and data.success:
+                    result = getattr(data.result, "content", None) if data.result is not None else None
+                    image = extract_generated_image(result, conversation_id)
+                    if image:
+                        tool_message["image"] = image
     return messages

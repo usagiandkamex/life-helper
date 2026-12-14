@@ -22,7 +22,14 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from copilot.session_events import SessionErrorData, SessionIdleData, SessionMode, UserMessageData
+from copilot.session_events import (
+    SessionErrorData,
+    SessionIdleData,
+    SessionMode,
+    ToolExecutionCompleteData,
+    ToolExecutionStartData,
+    UserMessageData,
+)
 
 from ..security import SecretMasker
 from .attachments import ATTACHMENT_ONLY_PROMPT, PreparedAttachments
@@ -165,6 +172,7 @@ class Turn:
     idles: int = 0
     read: dict[str, int] = field(default_factory=dict)
     error: str | None = None
+    tool_names: dict[str, str] = field(default_factory=dict)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -571,7 +579,12 @@ class TurnManager:
                 turn.wake.set()
                 # _answer() raises turn.error and _run() emits the single user-facing error: do not emit it twice.
                 return
-        mapped = map_event(event, self.masker)
+        tool_name = None
+        if isinstance(data, ToolExecutionStartData):
+            turn.tool_names[data.tool_call_id] = data.tool_name
+        elif isinstance(data, ToolExecutionCompleteData):
+            tool_name = turn.tool_names.pop(data.tool_call_id, None)
+        mapped = map_event(event, self.masker, turn.conversation_id, tool_name)
         if mapped is not None:
             self._emit(turn, mapped)
 

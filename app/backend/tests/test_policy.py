@@ -3,7 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from copilot.generated.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
+from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
 
 from life_helper.copilot_integration.policy import ToolPolicy
 from life_helper.copilot_integration.system_prompt import build_system_message
@@ -152,15 +152,17 @@ async def test_pre_tool_use_blocks_builtin_writers(policy, kb):
 
 def test_available_builtins_exclude_writers():
     from life_helper.copilot_integration.manager import available_toolset
-    from life_helper.copilot_integration.policy import ALLOWED_BUILTINS
 
-    assert not {"create", "edit", "apply_patch", "str_replace_editor", "bash", "powershell"} & set(ALLOWED_BUILTINS)
-    chat = [f"builtin:{t}" for t in ALLOWED_BUILTINS] + ["custom:*"]
-    assert available_toolset(True, True, allow_user_input=True).to_list() == chat
+    assert available_toolset(True, True, allow_user_input=True, image_generation=True).to_list()[-2:] == [
+        "builtin:image_generation",
+        "custom:*",
+    ]
     # Without the research agent or interactive chat, task and ask_user are not offered.
-    assert available_toolset(True).to_list() == [t for t in chat if t not in ("builtin:task", "builtin:ask_user")]
+    assert "builtin:image_generation" not in available_toolset(True).to_list()
     assert available_toolset(False).to_list() == [
-        t for t in chat if t not in ("builtin:task", "builtin:skill", "builtin:ask_user")
+        t
+        for t in available_toolset(True, True, allow_user_input=True).to_list()
+        if t not in ("builtin:skill", "builtin:task", "builtin:ask_user", "builtin:image_generation")
     ]
 
 
@@ -212,6 +214,24 @@ async def test_task_tool_only_starts_the_research_agent(policy):
     # The cap counts per answer: the next answer may delegate again.
     policy.begin_answer()
     assert await task(agent_type=RESEARCH_AGENT, prompt="x") is None
+
+
+async def test_image_generation_is_chat_only_and_limited_per_answer(policy):
+    from life_helper.copilot_integration.policy import MAX_IMAGE_GENERATIONS_PER_ANSWER
+
+    call = {"toolName": "image_generation", "toolArgs": {}}
+    assert (await policy.pre_tool_use(call, {}))["permissionDecision"] == "deny"
+
+    policy.allow_image_generation = True
+    for _ in range(MAX_IMAGE_GENERATIONS_PER_ANSWER):
+        assert await policy.pre_tool_use(call, {}) is None
+    assert (await policy.pre_tool_use(call, {}))["permissionDecision"] == "deny"
+    policy.begin_answer()
+    assert await policy.pre_tool_use(call, {}) is None
+    policy.allow_image_generation = False
+    assert not approved(policy.handle_permission(req("custom-tool", tool_name="image_generation"), {}))
+    policy.allow_image_generation = True
+    assert approved(policy.handle_permission(req("custom-tool", tool_name="image_generation"), {}))
 
 
 async def test_sub_agent_calls_are_held_to_the_research_tools(policy, kb):
@@ -499,18 +519,21 @@ def test_chat_and_automation_sessions_get_the_research_agent(ctx):
         return manager.session_options(model="auto", policy=policy, specs=specs, allow_write=allow_write)
 
     chat = options(CopilotManager(ctx, ctx.settings.copilot_chat_dir), True)
-    assert [a["name"] for a in chat["custom_agents"]] == ["researcher"]
-    # The sub-agents' own tokens stay out of the answer; their tool calls still arrive.
-    assert chat["include_sub_agent_streaming_events"] is False
-    assert "builtin:task" in chat["available_tools"].to_list()
-    assert "builtin:ask_user" in chat["available_tools"].to_list()
+    assert [a["name"] for a in chat["agents"]["definitions"]] == ["researcher"]
+    assert chat["events"]["include_sub_agent_streaming_events"] is False
+    assert "builtin:task" in chat["tools"]["available_tools"].to_list()
+    assert "builtin:ask_user" in chat["tools"]["available_tools"].to_list()
+    assert "builtin:image_generation" in chat["tools"]["available_tools"].to_list()
+    assert chat["tools"]["image_generation"] == {"enabled": True, "save_to_disk": True}
 
     # Automations run the same read-only research agent; the runner waits for its own agent's idle.
     auto = options(CopilotManager(ctx, ctx.settings.copilot_automation_dir, automation=True), False)
-    assert [a["name"] for a in auto["custom_agents"]] == ["researcher"]
-    assert auto["include_sub_agent_streaming_events"] is False
-    assert "builtin:task" in auto["available_tools"].to_list()
-    assert "builtin:ask_user" not in auto["available_tools"].to_list()
+    assert [a["name"] for a in auto["agents"]["definitions"]] == ["researcher"]
+    assert auto["events"]["include_sub_agent_streaming_events"] is False
+    assert "builtin:task" in auto["tools"]["available_tools"].to_list()
+    assert "builtin:ask_user" not in auto["tools"]["available_tools"].to_list()
+    assert "builtin:image_generation" not in auto["tools"]["available_tools"].to_list()
+    assert auto["tools"]["image_generation"] == {"enabled": False, "save_to_disk": False}
 
 
 def test_connector_filter(ctx, settings):

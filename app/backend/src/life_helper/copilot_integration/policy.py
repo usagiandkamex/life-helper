@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from copilot.generated.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
+from copilot.rpc import PermissionDecisionApproveOnce, PermissionDecisionReject
 
 from ..netguard import outbound_rejection, url_rejection
 from ..security import SecretMasker
@@ -28,7 +28,9 @@ from .agents import MAX_TASKS_PER_ANSWER, RESEARCH_AGENT, RESEARCH_AGENT_TOOLS
 logger = logging.getLogger(__name__)
 
 # The runtime names some tools per model: GPT-family models search with ``rg`` (paths only) instead of ``grep``.
-ALLOWED_BUILTINS = ("view", "grep", "rg", "glob", "web_fetch", "skill", "task", "ask_user")
+IMAGE_GENERATION_TOOL = "image_generation"
+MAX_IMAGE_GENERATIONS_PER_ANSWER = 2
+ALLOWED_BUILTINS = ("view", "grep", "rg", "glob", "web_fetch", "skill", "task", "ask_user", IMAGE_GENERATION_TOOL)
 READ_TOOLS = ("view", "grep", "rg", "glob")
 # ``task`` runs one sub-agent; the runtime names its arguments differently per model family.
 TASK_TOOL = "task"
@@ -97,6 +99,7 @@ class ToolPolicy:
     # Chat: every knowledge-base write waits for the user's approval, and is refused without an approver.
     require_approval: bool = False
     allow_user_input: bool = True
+    allow_image_generation: bool = False
     # The answer may hand a self-contained research theme to the read-only sub-agent (``task``); chat and automation
     # alike. The sub-agent runs in the foreground (``sync``), so several ``task`` calls are served one after another,
     # not concurrently. The automation runner waits for its own agent's idle so a sub-agent's idle does not end the
@@ -107,14 +110,16 @@ class ToolPolicy:
     write_lock_path: Path | None = None
     denials: list[str] = field(default_factory=list)
     tasks_started: int = 0
+    image_generations_started: int = 0
 
     def __post_init__(self) -> None:
         self.knowledge_root = self.knowledge_root.resolve()
         self.skills_root = self.skills_root.resolve()
 
     def begin_answer(self) -> None:
-        """An answer starts: the cap on research sub-agents counts per answer, not per session."""
+        """An answer starts: image and research-agent limits count per answer, not per session."""
         self.tasks_started = 0
+        self.image_generations_started = 0
 
     # -- path helpers ------------------------------------------------------------------------------------
 
@@ -171,6 +176,10 @@ class ToolPolicy:
             return self._deny(reason) if reason else PermissionDecisionApproveOnce()
         if kind == "custom-tool":
             name = request.tool_name
+            if name == IMAGE_GENERATION_TOOL:
+                if self.allow_image_generation:
+                    return PermissionDecisionApproveOnce()
+                return self._deny("この会話では画像生成を使えません")
             if name not in self.custom_tools:
                 return self._deny(f"未登録のツールです: {name}")
             if name in self.write_custom_tools and not self.allow_write:
@@ -203,6 +212,13 @@ class ToolPolicy:
         if tool in self.custom_tools:
             if tool in self.write_custom_tools and not self.allow_write:
                 return self._hook_deny(f"このオートメーションでは書き込み系ツールは使えません: {tool}")
+            return None
+        if tool == IMAGE_GENERATION_TOOL:
+            if not self.allow_image_generation:
+                return self._hook_deny("この会話では画像生成を使えません")
+            if self.image_generations_started >= MAX_IMAGE_GENERATIONS_PER_ANSWER:
+                return self._hook_deny("1 回の回答で生成できる画像は 2 枚までです")
+            self.image_generations_started += 1
             return None
         if tool not in ALLOWED_BUILTINS:
             return self._hook_deny(f"このツールは許可されていません: {tool}")

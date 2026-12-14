@@ -62,6 +62,13 @@ export function MessageItem({ item, onSchedule }: { item: Item; onSchedule?: (te
               </a>
             </figure>
           )}
+          {item.image && (
+            <figure className="screenshot generated-image">
+              <a href={item.image.url} target="_blank" rel="noreferrer">
+                <img src={item.image.url} alt={item.image.alt} loading="lazy" />
+              </a>
+            </figure>
+          )}
         </div>
       )
     case 'file_write':
