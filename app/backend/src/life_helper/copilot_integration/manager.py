@@ -185,7 +185,10 @@ class CopilotManager:
         self, *, allow_write: bool, extra_tools: list[ToolSpec] | None = None, connectors: list[str] | None = None
     ) -> tuple[list[ToolSpec], ToolPolicy]:
         """Custom tools plus the knowledge-base write tools, which are bound to the session's policy."""
+        from .decision_tools import build_decision_tools
+
         specs = build_tools(self.ctx, extra=extra_tools, connectors=connectors)
+        specs.extend(build_decision_tools(self))
         policy = self.build_policy(specs, allow_write=allow_write)
         knowledge_specs = build_knowledge_tools(policy)
         policy.custom_tools |= {spec.tool.name for spec in knowledge_specs}

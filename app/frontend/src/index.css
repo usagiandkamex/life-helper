@@ -314,8 +314,9 @@ fieldset.contents { display: contents; }
 .approval-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
 .msg.user-input.pending { border: 1px solid var(--primary); background: var(--md-surface-container-low); border-radius: var(--md-shape-m); padding: 0.75rem; }
 .user-input-question { margin: 0 0 0.6rem; font-weight: 600; }
-.user-input fieldset { display: grid; gap: 0.35rem; border: 0; margin: 0; padding: 0; }
-.user-input fieldset label { display: flex; align-items: flex-start; gap: 0.45rem; }
+.user-input fieldset { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 0.35rem; border: 0; margin: 0; padding: 0; }
+.user-input fieldset label { flex-direction: row; align-items: flex-start; gap: 0.45rem; min-height: 44px; padding: 0.5rem 0.25rem; font-size: 1rem; font-weight: 400; color: var(--text); overflow-wrap: anywhere; }
+.user-input fieldset label input { flex: none; margin: 0.2rem 0 0; }
 .user-input textarea { width: 100%; margin-top: 0.5rem; }
 .user-input-actions { display: flex; gap: 0.5rem; margin-top: 0.6rem; }
 .msg.user-input:not(.pending) { color: var(--muted); font-size: 0.85rem; }
