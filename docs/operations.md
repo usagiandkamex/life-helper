@@ -289,3 +289,9 @@
 | Azure Portal → Log Analytics（`log-…`） | `ContainerAppConsoleLogs_CL`（アプリ・ジョブのログ。秘密情報はマスク済み） |
 | Azure Portal → Log Analytics（`log-…`） | `ContainerAppSystemLogs_CL`（コンテナの起動・停止。実行が「中断」になったときは、その開始日時ごろのスケールイン・リビジョンの切り替え・メモリ不足（`OOMKilled`）・ジョブの制限時間の超過を確認） |
 | GitHub → Actions | CI / Deploy の結果 |
+
+## Decision model
+
+チャットやオートメーションで分類・評価を依頼すると、Copilot は `list_decision_models` で利用可能なモデルと制限を確認し、`ask_decision_model` で共通テキストに対する二択・選択・段階評価をまとめて問い合わせられます。モデル指定を省略すると Copilot の既定 decision model が使われます。decision model は通常の会話モデルではなく、モデル選択欄には表示されません。公開プレビューのため、利用不可・制限・課金については Copilot の設定と利用状況を確認してください。
+
+返される確率は推定で、拒否や同率もあり得ます。承認や安全性の判断の代わりにはなりません。既存の書き込み承認や通知条件は変更されません。問い合わせの直前に既知の秘密情報と検出できる機微情報は除去しますが、ツールの引数は通常の会話やオートメーションの履歴に残ります。秘密情報や機微情報を入力しないでください。
