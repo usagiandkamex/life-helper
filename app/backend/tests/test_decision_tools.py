@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from copilot import ToolInvocation
+from copilot.rpc import ServerDecisionsApi
 from pydantic import ValidationError
 
 from life_helper.copilot_integration.decision_tools import DecisionParams, build_decision_tools
@@ -43,8 +44,8 @@ async def test_decision_tools_use_own_manager_and_keep_probabilities(ctx, automa
         {"name": "route", "kind": "choice", "value": "a", "tied": True, "probabilities": []},
         {"name": "score", "kind": "refused"},
     ]
-    response = SimpleNamespace(to_dict=lambda: {"model": "decision", "answers": answers})
-    client = SimpleNamespace(rpc=SimpleNamespace(decisions=SimpleNamespace(ask=AsyncMock(return_value=response))))
+    wire = SimpleNamespace(request=AsyncMock(return_value={"model": "decision", "answers": answers, "latencyMs": 1}))
+    client = SimpleNamespace(rpc=SimpleNamespace(decisions=ServerDecisionsApi(wire)))
     manager.client = AsyncMock(return_value=(client, 0))
     tool = next(
         s.tool for s in manager.build_session_tools(allow_write=False)[0] if s.tool.name == "ask_decision_model"
@@ -52,7 +53,8 @@ async def test_decision_tools_use_own_manager_and_keep_probabilities(ctx, automa
     result = await invoke(tool, {"context": "説明", "questions": questions(), "model": "decision"})
 
     assert result["answers"] == answers
-    request = client.rpc.decisions.ask.await_args.args[0].to_dict()
+    assert wire.request.await_args.args[0] == "decisions.ask"
+    request = wire.request.await_args.args[1]
     assert request["context"] == {"kind": "text", "text": "説明"}
     assert request["questions"] == questions()
     assert request["model"] == "decision"
