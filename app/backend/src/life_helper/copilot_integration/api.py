@@ -31,7 +31,7 @@ from .attachments import (
     image_type,
     prepare_attachments,
 )
-from .events import GENERATED_IMAGE_NAME, generated_image_urls, history_from_events, posted_now, subagent_event
+from .events import GENERATED_IMAGE_NAME, history_from_events, posted_now, subagent_event
 from .manager import NoTokenError, SessionStateError
 from .turns import (
     ApprovalNotFoundError,
@@ -162,6 +162,7 @@ async def delete_conversation(
             if conv.started:
                 await ctx.copilot.delete_session(conversation_id)
             ctx.extras["conversations"].delete(conversation_id)
+            ctx.turns.forget_image_history(conversation_id)
     except TurnBusyError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, "the conversation is answering; wait until it finishes") from e
     except NoTokenError as e:
@@ -237,9 +238,7 @@ async def conversation_attachment(
     try:
         events = await _shared_events(ctx, conversation_id, conv.model)
     except TurnBusyError as e:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "the conversation is answering; wait until it finishes"
-        ) from e
+        raise HTTPException(status.HTTP_409_CONFLICT, "the conversation is answering; wait until it finishes") from e
     except NoTokenError as e:
         raise _reauth() from e
     except SessionStateError as e:
@@ -339,25 +338,28 @@ async def conversation_generated_image(
     active_turn = ctx.turns.get(active_id) if active_id else None
     if active_turn is not None:
         await active_turn.image_history_ready.wait()
-        referenced = image_url in active_turn.historical_image_urls or any(
-            event.get("type") == "tool_end"
-            and isinstance(event.get("image"), dict)
-            and event["image"].get("url") == image_url
-            for event in active_turn.events
-        )
+        referenced = image_url in active_turn.historical_image_urls
+    elif ctx.turns.image_history_loaded(conversation_id):
+        referenced = image_url in ctx.turns.image_urls(conversation_id)
     else:
         try:
             events = await _shared_events(ctx, conversation_id, conv.model)
         except TurnBusyError as e:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT, "the conversation is answering; wait until it finishes"
-            ) from e
+            active_id = ctx.turns.active_turn_id(conversation_id)
+            active_turn = ctx.turns.get(active_id) if active_id else None
+            if active_turn is None:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, "the conversation is answering; wait until it finishes"
+                ) from e
+            await active_turn.image_history_ready.wait()
+            referenced = image_url in active_turn.historical_image_urls
         except NoTokenError as e:
             raise _reauth() from e
         except SessionStateError as e:
             raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e)) from e
-
-        referenced = image_url in generated_image_urls(events, conversation_id)
+        else:
+            ctx.turns.restore_image_history(conversation_id, events)
+            referenced = image_url in ctx.turns.image_urls(conversation_id)
     if not referenced:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "image not found")
     file = await asyncio.to_thread(

@@ -62,6 +62,7 @@ APPROVAL_REASONS = {
 FOLLOW_UP_MODES = ("now", "later")
 # Messages that may wait in a turn at once (「あとで送信」, and 「すぐに送信」 until it is handed to Copilot).
 MAX_WAITING_MESSAGES = 10
+IMAGE_HISTORY_TIMEOUT_SECONDS = 2
 
 
 class TurnBusyError(RuntimeError):
@@ -177,6 +178,7 @@ class Turn:
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     historical_image_urls: set[str] = field(default_factory=set)
     image_history_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    image_history_cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class TurnManager:
@@ -194,7 +196,23 @@ class TurnManager:
         self.timeout_seconds = timeout_seconds
         self._turns: dict[str, Turn] = {}
         self._busy: dict[str, str] = {}
+        self._image_history_urls: dict[str, set[str]] = {}
+        self._image_history_loaded: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
+
+    def image_urls(self, conversation_id: str) -> set[str]:
+        return self._image_history_urls.setdefault(conversation_id, set())
+
+    def image_history_loaded(self, conversation_id: str) -> bool:
+        return conversation_id in self._image_history_loaded
+
+    def restore_image_history(self, conversation_id: str, events: list[Any]) -> None:
+        self.image_urls(conversation_id).update(generated_image_urls(events, conversation_id))
+        self._image_history_loaded.add(conversation_id)
+
+    def forget_image_history(self, conversation_id: str) -> None:
+        self._image_history_urls.pop(conversation_id, None)
+        self._image_history_loaded.discard(conversation_id)
 
     def busy(self, conversation_id: str) -> bool:
         return conversation_id in self._busy
@@ -235,6 +253,7 @@ class TurnManager:
             raise TurnBusyError("this conversation is already answering")
         self._loop = asyncio.get_running_loop()
         turn = Turn(id=uuid.uuid4().hex, conversation_id=conversation_id, model=model)
+        turn.historical_image_urls = self.image_urls(conversation_id)
         self._turns[turn.id] = turn
         self._busy[conversation_id] = turn.id
         turn.task = asyncio.create_task(self._run(turn, prompt, model, attachments or [], display_prompt))
@@ -440,10 +459,7 @@ class TurnManager:
             turn.active = await self.manager.open_session(
                 turn.conversation_id, model=model, resume=conversation.started, write_scope=scope
             )
-            if conversation.started:
-                events = await turn.active.session.get_events()
-                turn.historical_image_urls = generated_image_urls(events, turn.conversation_id)
-            turn.image_history_ready.set()
+            await self._restore_image_history(turn, conversation.started)
             self.conversations.update(turn.conversation_id, started=True, model=model)
             unsubscribe = turn.active.session.on(lambda ev: self._on_event(turn, ev))
             try:
@@ -486,6 +502,7 @@ class TurnManager:
             # cards before "end" so every card receives its result on the stream. Nothing is sent any more either:
             # what Copilot has not read goes back to the user.
             turn.stopping = True
+            turn.image_history_cancelled.set()
             self._cancel_user_inputs(turn)
             turn.unsent = [self._unsent(m) for m in turn.follow_ups if m.unsent]
             for message in turn.follow_ups:
@@ -502,6 +519,42 @@ class TurnManager:
             self._busy.pop(turn.conversation_id, None)
             self._emit(turn, {"type": "end", "unsent": turn.unsent} if turn.unsent else {"type": "end"})
             self._schedule_expiry(turn)
+
+    async def _restore_image_history(self, turn: Turn, started: bool) -> None:
+        """Restore generated-image references once, without making a reply depend on history loading."""
+        conversation_id = turn.conversation_id
+        if self.image_history_loaded(conversation_id):
+            turn.image_history_ready.set()
+            return
+        if not started:
+            self._image_history_loaded.add(conversation_id)
+            turn.image_history_ready.set()
+            return
+
+        history = asyncio.create_task(turn.active.session.get_events())
+        cancelled = asyncio.create_task(turn.image_history_cancelled.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (history, cancelled),
+                timeout=IMAGE_HISTORY_TIMEOUT_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if history in done:
+                self.restore_image_history(conversation_id, history.result())
+            else:
+                history.cancel()
+                await asyncio.gather(history, return_exceptions=True)
+        except asyncio.CancelledError:
+            history.cancel()
+            await asyncio.gather(history, return_exceptions=True)
+            raise
+        except Exception:
+            logger.debug("generated image history could not be restored", exc_info=True)
+        finally:
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+            self._image_history_loaded.add(conversation_id)
+            turn.image_history_ready.set()
 
     def _message_event(self, kind: str, message: FollowUp) -> dict:
         """queued / user: the message as the chat shows it. Only "user" puts the message in the conversation, so
@@ -543,6 +596,10 @@ class TurnManager:
                 self._mark_read(turn, message, turn.read[message_id])
         steering: list[FollowUp] = []
         while True:
+            if turn.idles > idles and self._next_waiting(turn, "now") is not None:
+                # An immediate message sent after idle starts a new answer, with a fresh per-answer budget.
+                turn.active.policy.begin_answer()
+                idles = turn.idles
             while (extra := self._next_waiting(turn, "now")) is not None:
                 extra.state = "sent"
                 steering.append(extra)
@@ -594,6 +651,9 @@ class TurnManager:
             tool_name = turn.tool_names.pop(data.tool_call_id, None)
         mapped = map_event(event, self.masker, turn.conversation_id, tool_name)
         if mapped is not None:
+            image = mapped.get("image")
+            if isinstance(image, dict) and isinstance(image.get("url"), str):
+                turn.historical_image_urls.add(image["url"])
             self._emit(turn, mapped)
 
     def _note_read(self, turn: Turn, data: UserMessageData) -> None:
@@ -671,6 +731,7 @@ class TurnManager:
     async def _abort_quietly(self, turn: Turn) -> None:
         # First of all: an already approved write may be waiting for the write lock and must not save any more.
         turn.stopping = True
+        turn.image_history_cancelled.set()
         self._cancel_user_inputs(turn)
         self._cancel_approvals(turn)
         if turn.active is not None:

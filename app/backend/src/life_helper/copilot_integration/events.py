@@ -30,7 +30,10 @@ ARG_PREVIEW_LIMIT = 600
 RESULT_PREVIEW_LIMIT = 1200
 SCREENSHOT_ID = re.compile(r"[0-9a-f]{32}")
 GENERATED_IMAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}\.(?:png|jpe?g|webp|gif)", re.IGNORECASE)
-SAVED_IMAGE_PATH = re.compile(r"\bsaved_to:\s*[`'\"]?([^\s`'\"]+)", re.IGNORECASE)
+SAVED_IMAGE_PATH = re.compile(
+    r"\bsaved_to:\s*(?:[`'\"]([^`'\"]+)[`'\"]|([^\r\n]+))",
+    re.IGNORECASE,
+)
 USER_INPUT_QUESTION_LIMIT = 1000
 USER_INPUT_CHOICE_LIMIT = 200
 USER_INPUT_MAX_CHOICES = 20
@@ -91,7 +94,7 @@ def extract_generated_image(result: Any, conversation_id: str) -> dict | None:
     if not isinstance(saved_to, str):
         text = result if isinstance(result, str) else ""
         match = SAVED_IMAGE_PATH.search(text)
-        saved_to = match.group(1) if match else None
+        saved_to = (match.group(1) or match.group(2)) if match else None
     if not isinstance(saved_to, str):
         return None
     path = Path(saved_to.strip().rstrip(".,;:"))
