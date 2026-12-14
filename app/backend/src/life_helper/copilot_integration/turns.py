@@ -553,7 +553,6 @@ class TurnManager:
         finally:
             cancelled.cancel()
             await asyncio.gather(cancelled, return_exceptions=True)
-            self._image_history_loaded.add(conversation_id)
             turn.image_history_ready.set()
 
     def _message_event(self, kind: str, message: FollowUp) -> dict:

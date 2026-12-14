@@ -216,7 +216,9 @@ async def _shared_events(ctx: AppContext, conversation_id: str, model: str) -> l
                     if ctx.extras["conversations"].get(conversation_id) is None:
                         raise HTTPException(status.HTTP_404_NOT_FOUND, "conversation not found")
                     active = await ctx.copilot.open_session(conversation_id, model=model, resume=True)
-                    return await active.session.get_events()
+                    events = await active.session.get_events()
+                    ctx.turns.restore_image_history(conversation_id, events)
+                    return events
             finally:
                 reads.pop(conversation_id, None)
 
@@ -343,7 +345,7 @@ async def conversation_generated_image(
         referenced = image_url in ctx.turns.image_urls(conversation_id)
     else:
         try:
-            events = await _shared_events(ctx, conversation_id, conv.model)
+            await _shared_events(ctx, conversation_id, conv.model)
         except TurnBusyError as e:
             active_id = ctx.turns.active_turn_id(conversation_id)
             active_turn = ctx.turns.get(active_id) if active_id else None
@@ -358,7 +360,6 @@ async def conversation_generated_image(
         except SessionStateError as e:
             raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e)) from e
         else:
-            ctx.turns.restore_image_history(conversation_id, events)
             referenced = image_url in ctx.turns.image_urls(conversation_id)
     if not referenced:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "image not found")

@@ -1412,29 +1412,86 @@ async def test_previous_generated_image_available_during_next_turn(ctx, tmp_path
             await asyncio.wait_for(second.task, timeout=5)
 
 
-async def test_image_history_failure_does_not_fail_reply_or_rescan(ctx):
+async def test_shared_history_restores_generated_image_cache(ctx, tmp_path):
     from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import conversation_generated_image, conversation_messages
 
     init_core(ctx)
     init_chat(ctx)
     conv = ctx.extras["conversations"].create("", "auto")
     ctx.extras["conversations"].update(conv.id, started=True)
+    image_dir = tmp_path / "session-state" / conv.id / "images"
+    image_dir.mkdir(parents=True)
+    (image_dir / "first.png").write_bytes(PNG)
+
+    class HistorySession(FakeSession):
+        reads = 0
+
+        async def get_events(self):
+            self.reads += 1
+            return [
+                SimpleNamespace(data=ToolExecutionStartData(tool_call_id="img", tool_name="image_generation")),
+                SimpleNamespace(
+                    data=ToolExecutionCompleteData(
+                        tool_call_id="img",
+                        success=True,
+                        result=ToolExecutionCompleteResult(content=f"saved_to: {image_dir / 'first.png'}"),
+                    )
+                ),
+            ]
+
+    session = HistorySession()
+    fake = install_fake(ctx, session)
+    fake.base_dir = tmp_path
+    await conversation_messages(conv.id, user=None, ctx=ctx)
+    assert ctx.turns.image_history_loaded(conv.id)
+    assert (await conversation_generated_image(conv.id, "first.png", user=None, ctx=ctx)).body == PNG
+    assert session.reads == 1
+    turn = await ctx.turns.start(conv.id, "next", "auto")
+    await asyncio.wait_for(turn.task, timeout=5)
+    assert session.reads == 1
+
+
+async def test_image_history_failure_does_not_fail_reply_and_retries(ctx, tmp_path):
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import conversation_generated_image
+
+    init_core(ctx)
+    init_chat(ctx)
+    conv = ctx.extras["conversations"].create("", "auto")
+    ctx.extras["conversations"].update(conv.id, started=True)
+    image_dir = tmp_path / "session-state" / conv.id / "images"
+    image_dir.mkdir(parents=True)
+    (image_dir / "first.png").write_bytes(PNG)
 
     class BrokenHistorySession(FakeSession):
         reads = 0
 
         async def get_events(self):
             self.reads += 1
-            raise RuntimeError("history unavailable")
+            if self.reads == 1:
+                raise RuntimeError("history unavailable")
+            return [
+                SimpleNamespace(data=ToolExecutionStartData(tool_call_id="img", tool_name="image_generation")),
+                SimpleNamespace(
+                    data=ToolExecutionCompleteData(
+                        tool_call_id="img",
+                        success=True,
+                        result=ToolExecutionCompleteResult(content=f"saved_to: {image_dir / 'first.png'}"),
+                    )
+                ),
+            ]
 
     session = BrokenHistorySession()
-    install_fake(ctx, session)
-    for prompt in ("first", "second"):
-        turn = await ctx.turns.start(conv.id, prompt, "auto")
-        await asyncio.wait_for(turn.task, timeout=5)
-        assert not any(event["type"] == "error" for event in turn.events)
-    assert session.reads == 1
-    assert session.prompts == ["first", "second"]
+    fake = install_fake(ctx, session)
+    fake.base_dir = tmp_path
+    turn = await ctx.turns.start(conv.id, "first", "auto")
+    await asyncio.wait_for(turn.task, timeout=5)
+    assert not any(event["type"] == "error" for event in turn.events)
+    assert not ctx.turns.image_history_loaded(conv.id)
+    assert (await conversation_generated_image(conv.id, "first.png", user=None, ctx=ctx)).body == PNG
+    assert session.reads == 2
+    assert ctx.turns.image_history_loaded(conv.id)
 
 
 async def test_aborting_turn_cancels_image_history_restore(ctx):
@@ -1464,6 +1521,7 @@ async def test_aborting_turn_cancels_image_history_restore(ctx):
     await asyncio.wait_for(turn.task, timeout=5)
     assert cancelled.is_set()
     assert session.prompts == []
+    assert not ctx.turns.image_history_loaded(conv.id)
 
 
 async def test_image_history_restore_timeout_does_not_block_reply(ctx, monkeypatch):
@@ -1492,6 +1550,7 @@ async def test_image_history_restore_timeout_does_not_block_reply(ctx, monkeypat
     assert cancelled.is_set()
     assert session.prompts == ["continue without history"]
     assert not any(event["type"] == "error" for event in turn.events)
+    assert not ctx.turns.image_history_loaded(conv.id)
 
 
 async def test_immediate_message_after_idle_gets_a_fresh_image_budget(ctx):
