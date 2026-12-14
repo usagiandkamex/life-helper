@@ -38,6 +38,7 @@ from .events import (
     USER_INPUT_CHOICE_LIMIT,
     USER_INPUT_MAX_CHOICES,
     USER_INPUT_QUESTION_LIMIT,
+    generated_image_urls,
     map_event,
     posted_now,
     subagent_event,
@@ -174,6 +175,8 @@ class Turn:
     error: str | None = None
     tool_names: dict[str, str] = field(default_factory=dict)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
+    historical_image_urls: set[str] = field(default_factory=set)
+    image_history_ready: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class TurnManager:
@@ -437,6 +440,10 @@ class TurnManager:
             turn.active = await self.manager.open_session(
                 turn.conversation_id, model=model, resume=conversation.started, write_scope=scope
             )
+            if conversation.started:
+                events = await turn.active.session.get_events()
+                turn.historical_image_urls = generated_image_urls(events, turn.conversation_id)
+            turn.image_history_ready.set()
             self.conversations.update(turn.conversation_id, started=True, model=model)
             unsubscribe = turn.active.session.on(lambda ev: self._on_event(turn, ev))
             try:
@@ -474,6 +481,7 @@ class TurnManager:
                 await self.manager.close_session(turn.conversation_id)
             self._emit(turn, {"type": "error", "message": self.masker.mask_text(str(exc)) or "エラーが発生しました"})
         finally:
+            turn.image_history_ready.set()
             # From here on no approval or approved write may go on (the release below awaits); settle the open
             # cards before "end" so every card receives its result on the stream. Nothing is sent any more either:
             # what Copilot has not read goes back to the user.

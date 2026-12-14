@@ -104,6 +104,26 @@ def extract_generated_image(result: Any, conversation_id: str) -> dict | None:
     }
 
 
+def generated_image_urls(events: list[Any], conversation_id: str) -> set[str]:
+    tool_names: dict[str, str] = {}
+    urls: set[str] = set()
+    for event in events:
+        data = getattr(event, "data", None)
+        if isinstance(data, ToolExecutionStartData):
+            tool_names[data.tool_call_id] = data.tool_name
+        elif isinstance(data, ToolExecutionCompleteData):
+            tool_name = tool_names.pop(data.tool_call_id, None)
+            result = getattr(data.result, "content", None) if data.result is not None else None
+            image = (
+                extract_generated_image(result, conversation_id)
+                if data.success and tool_name == "image_generation"
+                else None
+            )
+            if image is not None:
+                urls.add(image["url"])
+    return urls
+
+
 def _as_dict(result: Any) -> dict | None:
     data = result
     if isinstance(result, str):

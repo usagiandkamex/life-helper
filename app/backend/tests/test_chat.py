@@ -1285,6 +1285,7 @@ def test_generated_image_events_and_history_hide_the_saved_path(client, ctx, tmp
             }
         ],
     )
+    active_turn.image_history_ready.set()
     ctx.turns._turns[active_turn.id] = active_turn
     ctx.turns._busy[conv["id"]] = active_turn.id
     live_response = client.get(
@@ -1298,6 +1299,85 @@ def test_generated_image_events_and_history_hide_the_saved_path(client, ctx, tmp
         f"/api/conversations/{conv['id']}/images/missing.png",
         headers={"x-csrf-token": csrf},
     ).status_code == 404
+
+
+async def test_previous_generated_image_available_during_next_turn(ctx, tmp_path):
+    from fastapi import HTTPException
+
+    from life_helper.bootstrap import init_chat, init_core
+    from life_helper.copilot_integration.api import conversation_generated_image
+
+    init_core(ctx)
+    init_chat(ctx)
+    conv = ctx.extras["conversations"].create("", "auto")
+    image_dir = tmp_path / "session-state" / conv.id / "images"
+    image_dir.mkdir(parents=True)
+    for name in ("first.png", "second.png", "unreferenced.png"):
+        (image_dir / name).write_bytes(PNG)
+
+    def image_events(name, call_id):
+        return [
+            SimpleNamespace(data=ToolExecutionStartData(tool_call_id=call_id, tool_name="image_generation")),
+            SimpleNamespace(
+                data=ToolExecutionCompleteData(
+                    tool_call_id=call_id,
+                    success=True,
+                    result=ToolExecutionCompleteResult(content=f"saved_to: {image_dir / name}"),
+                )
+            ),
+        ]
+
+    reading = asyncio.Event()
+    finish_read = asyncio.Event()
+    answering = asyncio.Event()
+    finish_answer = asyncio.Event()
+
+    class ImageSession(FakeSession):
+        history = []
+        reads = 0
+
+        async def get_events(self):
+            assert not answering.is_set()
+            self.reads += 1
+            reading.set()
+            await finish_read.wait()
+            return self.history
+
+        async def answer(self, prompt):
+            events = image_events("first.png" if prompt == "one" else "second.png", prompt)
+            for event in events:
+                self._fire(event.data)
+            self.history.extend(events)
+            if prompt == "two":
+                answering.set()
+                await finish_answer.wait()
+
+    session = ImageSession()
+    fake = install_fake(ctx, session)
+    fake.base_dir = tmp_path
+    first = await ctx.turns.start(conv.id, "one", "auto")
+    await asyncio.wait_for(first.task, timeout=5)
+
+    second = await ctx.turns.start(conv.id, "two", "auto")
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        pending = asyncio.create_task(conversation_generated_image(conv.id, "first.png", user=None, ctx=ctx))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        finish_read.set()
+        assert (await asyncio.wait_for(pending, timeout=5)).body == PNG
+        await asyncio.wait_for(answering.wait(), timeout=5)
+        for name in ("first.png", "second.png"):
+            response = await conversation_generated_image(conv.id, name, user=None, ctx=ctx)
+            assert response.body == PNG
+        with pytest.raises(HTTPException) as error:
+            await conversation_generated_image(conv.id, "unreferenced.png", user=None, ctx=ctx)
+        assert error.value.status_code == 404
+        assert session.reads == 1
+    finally:
+        finish_read.set()
+        finish_answer.set()
+        await asyncio.wait_for(second.task, timeout=5)
 
 
 @pytest.mark.parametrize(

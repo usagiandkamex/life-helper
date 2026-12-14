@@ -14,8 +14,6 @@ from urllib.parse import quote
 from copilot.session_events import (
     AttachmentBlob,
     SessionBinaryAssetData,
-    ToolExecutionCompleteData,
-    ToolExecutionStartData,
     UserMessageData,
 )
 from fastapi import APIRouter, Depends, Header, HTTPException, status
@@ -33,7 +31,7 @@ from .attachments import (
     image_type,
     prepare_attachments,
 )
-from .events import GENERATED_IMAGE_NAME, extract_generated_image, history_from_events, posted_now, subagent_event
+from .events import GENERATED_IMAGE_NAME, generated_image_urls, history_from_events, posted_now, subagent_event
 from .manager import NoTokenError, SessionStateError
 from .turns import (
     ApprovalNotFoundError,
@@ -340,7 +338,8 @@ async def conversation_generated_image(
     active_id = ctx.turns.active_turn_id(conversation_id)
     active_turn = ctx.turns.get(active_id) if active_id else None
     if active_turn is not None:
-        referenced = any(
+        await active_turn.image_history_ready.wait()
+        referenced = image_url in active_turn.historical_image_urls or any(
             event.get("type") == "tool_end"
             and isinstance(event.get("image"), dict)
             and event["image"].get("url") == image_url
@@ -358,23 +357,7 @@ async def conversation_generated_image(
         except SessionStateError as e:
             raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(e)) from e
 
-        tool_names: dict[str, str] = {}
-        referenced = False
-        for event in events:
-            data = getattr(event, "data", None)
-            if isinstance(data, ToolExecutionStartData):
-                tool_names[data.tool_call_id] = data.tool_name
-            elif isinstance(data, ToolExecutionCompleteData):
-                tool_name = tool_names.pop(data.tool_call_id, None)
-                result = getattr(data.result, "content", None) if data.result is not None else None
-                image = (
-                    extract_generated_image(result, conversation_id)
-                    if data.success and tool_name == "image_generation"
-                    else None
-                )
-                if image is not None and image["url"] == image_url:
-                    referenced = True
-                    break
+        referenced = image_url in generated_image_urls(events, conversation_id)
     if not referenced:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "image not found")
     file = await asyncio.to_thread(
