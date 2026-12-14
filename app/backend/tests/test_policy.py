@@ -152,18 +152,33 @@ async def test_pre_tool_use_blocks_builtin_writers(policy, kb):
 
 def test_available_builtins_exclude_writers():
     from life_helper.copilot_integration.manager import available_toolset
+    from life_helper.copilot_integration.policy import ALLOWED_BUILTINS
 
-    assert available_toolset(True, True, allow_user_input=True, image_generation=True).to_list()[-2:] == [
-        "builtin:image_generation",
-        "custom:*",
-    ]
-    # Without the research agent or interactive chat, task and ask_user are not offered.
-    assert "builtin:image_generation" not in available_toolset(True).to_list()
-    assert available_toolset(False).to_list() == [
-        t
-        for t in available_toolset(True, True, allow_user_input=True).to_list()
-        if t not in ("builtin:skill", "builtin:task", "builtin:ask_user", "builtin:image_generation")
-    ]
+    assert not set(ALLOWED_BUILTINS) & {
+        "bash",
+        "shell",
+        "powershell",
+        "create",
+        "edit",
+        "apply_patch",
+        "str_replace_editor",
+    }
+    for skills in (False, True):
+        for subagents in (False, True):
+            for user_input in (False, True):
+                for images in (False, True):
+                    excluded = {
+                        name
+                        for name, enabled in (
+                            ("skill", skills),
+                            ("task", subagents),
+                            ("ask_user", user_input),
+                            ("image_generation", images),
+                        )
+                        if not enabled
+                    }
+                    expected = [f"builtin:{name}" for name in ALLOWED_BUILTINS if name not in excluded] + ["custom:*"]
+                    assert available_toolset(skills, subagents, user_input, images).to_list() == expected
 
 
 async def test_task_tool_only_starts_the_research_agent(policy):
