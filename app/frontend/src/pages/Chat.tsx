@@ -56,7 +56,8 @@ let lastOpened: { kind: 'chat' | 'automation'; id: string } | null = null
 // model null: the model the conversation last answered with (or the default). NEW_CONVERSATION: one not created yet.
 type Composer = { input: string; attachments: PendingAttachment[]; model: string | null }
 type VoiceTarget = { kind: 'new' } | { kind: 'conversation'; id: string }
-type QueuedVoiceMessage = { text: string; target: VoiceTarget; generation: number; epoch: number }
+type VoiceSession = { target: VoiceTarget; generation: number; epoch: number; active: boolean }
+type QueuedVoiceMessage = { text: string; target: VoiceTarget; generation: number; epoch: number; session: VoiceSession }
 const NEW_CONVERSATION = ''
 // Files being read for a composer (key as in composerKeyRef), held against its limits until they are attached.
 type PendingRead = { key: string | null; count: number; bytes: number }
@@ -228,8 +229,11 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
   const turnIdRef = useRef<string | null>(null)
   const screenCaptureRef = useRef<(() => Promise<File | null>) | null>(null)
   const speakRef = useRef<((text: string) => void) | null>(null)
+  const stopVoiceRef = useRef<(() => void) | null>(null)
+  const voiceSessionRef = useRef<VoiceSession | null>(null)
   const voiceQueueRef = useRef<QueuedVoiceMessage[]>([])
   const voiceSendingRef = useRef(false)
+  const sendingRef = useRef(false)
   const voiceInFlightTargetRef = useRef<VoiceTarget | null>(null)
   const speechCutoffsRef = useRef(new Map<string, number>())
   const latestEventIdsRef = useRef(new Map<string, number>())
@@ -343,7 +347,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     }
   }, [showReading])
 
-  const selectConversation = useCallback((id: string | null) => {
+  const selectConversation = useCallback((id: string | null, preserveVoice = false) => {
+    if (!preserveVoice) stopVoiceRef.current?.()
     generationRef.current += 1
     turnIdRef.current = null
     setHistoryLoading(false)
@@ -840,6 +845,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     filesOverride?: PendingAttachment[],
     voice = false,
     captureScreen = true,
+    voiceActive = () => true,
   ): Promise<boolean> => {
     const draft = input
     const prompt = (promptOverride ?? input).trim()
@@ -847,7 +853,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     const targetConversationId = currentIdRef.current
     let generation = generationRef.current
     const voiceGeneration = generation
-    if ((!prompt && files.length === 0) || (!voice && turnId) || sending || (!voice && (reading || followUpSending)))
+    if ((!prompt && files.length === 0) || (!voice && turnId) || sendingRef.current || (!voice && (reading || followUpSending)))
       return false
     const promptIssue = promptProblem(prompt)
     if (promptIssue) {
@@ -857,6 +863,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     const speechCutoff = turnIdRef.current ? (latestEventIdsRef.current.get(turnIdRef.current) ?? -1) : -1
     if (voice && turnIdRef.current) speechCutoffsRef.current.set(turnIdRef.current, speechCutoff)
     setError('')
+    sendingRef.current = true
     setSending(true)
     try {
       if (captureScreen) {
@@ -864,18 +871,21 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         if (screen) files.push(await readAttachment(screen))
       }
     } catch (e) {
+      sendingRef.current = false
       if (mountedRef.current) {
         setSending(false)
         setError((e as Error).message)
       }
       return false
     }
-    if (generationRef.current !== generation || !mountedRef.current) {
+    if (generationRef.current !== generation || !mountedRef.current || !voiceActive()) {
+      sendingRef.current = false
       if (mountedRef.current) setSending(false)
       return false
     }
     const problem = attachmentProblem(files)
     if (problem) {
+      sendingRef.current = false
       setSending(false)
       setError(problem)
       return false
@@ -888,15 +898,20 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
       if (!id) {
         const conv = await api<Conversation>('/api/conversations', { method: 'POST', body: json({ model: selectedModel }) })
         // Not sent; what was written stays in the composer of a new conversation.
-        if (generationRef.current !== generation || !mountedRef.current) {
+        if (generationRef.current !== generation || !mountedRef.current || !voiceActive()) {
           loadConversations()
           return false
         }
         id = conv.id
-        selectConversation(id)
+        selectConversation(id, voice)
         // The composer goes with what is being sent into the conversation just made.
         moveNewComposer(id)
         if (voice) {
+          const session = voiceSessionRef.current
+          if (session?.generation === voiceGeneration && session.target.kind === 'new') {
+            session.target = { kind: 'conversation', id: conv.id }
+            session.generation = generationRef.current
+          }
           voiceInFlightTargetRef.current = { kind: 'conversation', id: conv.id }
           voiceQueueRef.current = voiceQueueRef.current.map((queued) =>
             queued.target.kind === 'new' && queued.generation === voiceGeneration
@@ -945,13 +960,17 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
             return false
           }
           const ok = window.confirm(`${e.message}\nこの内容を Copilot に送信しますか？（ファイルには保存されません）`)
-          if (ok) return await send(true, prompt, files, false, false)
+          if (ok) {
+            sendingRef.current = false
+            return await send(true, prompt, files, false, false)
+          }
           return false
         }
         setError((e as Error).message)
         return false
       }
     } finally {
+      sendingRef.current = false
       if (mountedRef.current) setSending(false)
     }
   }
@@ -965,6 +984,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     files = attachments,
     voice = false,
     captureScreen = true,
+    voiceActive = () => true,
   ): Promise<boolean> => {
     const id = currentIdRef.current
     const activeTurn = turnIdRef.current
@@ -987,7 +1007,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         return false
       }
     }
-    if (generationRef.current !== generation || !mountedRef.current) {
+    if (generationRef.current !== generation || !mountedRef.current || !voiceActive()) {
       if (!voice) setFollowUpSending(null)
       return false
     }
@@ -1079,17 +1099,18 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     }
   }
 
-  const sendVoiceMessage = async (text: string) => {
-    const target: VoiceTarget = currentIdRef.current
-      ? { kind: 'conversation', id: currentIdRef.current }
-      : { kind: 'new' }
-    const generation = generationRef.current
-    const epoch = epochRef.current
-    if (!mountedRef.current) {
+  const voiceSendRef = useRef({ send, sendFollowUp })
+  useLayoutEffect(() => {
+    voiceSendRef.current = { send, sendFollowUp }
+  })
+
+  const sendVoiceMessage = async (text: string, session: VoiceSession, draftOnly: boolean) => {
+    const { target, generation, epoch } = session
+    if (draftOnly || !session.active || generation !== generationRef.current || !mountedRef.current) {
       keepVoiceDraft(target, text, epoch)
       return
     }
-    voiceQueueRef.current.push({ text, target, generation, epoch })
+    voiceQueueRef.current.push({ text, target, generation, epoch, session })
     setVoiceQueued(voiceQueueRef.current.length)
     if (voiceSendingRef.current) return
     voiceSendingRef.current = true
@@ -1104,7 +1125,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
           (message.target.kind === 'new' ||
             (selected.kind === 'conversation' && message.target.id === selected.id)) &&
           (message.target.kind !== 'new' || message.generation === generationRef.current)
-        if (!sameTarget) {
+        if (!sameTarget || !message.session.active) {
           if (mountedRef.current) {
             setError('会話を切り替えたため、音声入力を送信しませんでした。')
             updateComposer(voiceTargetKey(message.target), {
@@ -1118,8 +1139,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         let sent = false
         try {
           sent = turnIdRef.current
-            ? await sendFollowUp('now', false, message.text, [], true)
-            : await send(false, message.text, [], true)
+            ? await voiceSendRef.current.sendFollowUp('now', false, message.text, [], true, true, () => message.session.active)
+            : await voiceSendRef.current.send(false, message.text, [], true, true, () => message.session.active)
         } catch (e) {
           if (mountedRef.current) setError((e as Error).message)
         }
@@ -1141,6 +1162,29 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
       voiceSendingRef.current = false
       voiceInFlightTargetRef.current = null
       if (mountedRef.current) setVoiceQueued(0)
+    }
+  }
+
+  const startVoiceSession = () => {
+    const session: VoiceSession = {
+      target: currentIdRef.current ? { kind: 'conversation', id: currentIdRef.current } : { kind: 'new' },
+      generation: generationRef.current,
+      epoch: epochRef.current,
+      active: true,
+    }
+    voiceSessionRef.current = session
+    return {
+      onMessage: (text: string, draftOnly: boolean) => void sendVoiceMessage(text, session, draftOnly),
+      onStop: () => {
+        session.active = false
+        const remaining: QueuedVoiceMessage[] = []
+        for (const message of voiceQueueRef.current) {
+          if (message.session === session) keepVoiceDraft(message.target, message.text, message.epoch)
+          else remaining.push(message)
+        }
+        voiceQueueRef.current = remaining
+        if (mountedRef.current) setVoiceQueued(remaining.length)
+      },
     }
   }
 
@@ -1388,7 +1432,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
               </div>
             )}
             <LiveConversationControls
-              onVoiceMessage={(text) => void sendVoiceMessage(text)}
+              onVoiceStart={startVoiceSession}
+              stopVoiceRef={stopVoiceRef}
               captureRef={screenCaptureRef}
               speakRef={speakRef}
               queuedMessages={voiceQueued}

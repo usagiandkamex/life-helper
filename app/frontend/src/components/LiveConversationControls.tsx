@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 type RecognitionResult = { isFinal: boolean; 0: { transcript: string } }
 type RecognitionEvent = { resultIndex: number; results: ArrayLike<RecognitionResult> }
@@ -20,14 +20,16 @@ type SpeechWindow = Window & {
 }
 
 type LiveConversationControlsProps = {
-  onVoiceMessage: (text: string) => void
+  onVoiceStart: () => { onMessage: (text: string, draftOnly: boolean) => void; onStop: () => void }
+  stopVoiceRef: { current: (() => void) | null }
   captureRef: { current: (() => Promise<File | null>) | null }
   speakRef: { current: ((text: string) => void) | null }
   queuedMessages: number
 }
 
 export function LiveConversationControls({
-  onVoiceMessage,
+  onVoiceStart,
+  stopVoiceRef,
   captureRef,
   speakRef,
   queuedMessages,
@@ -42,21 +44,22 @@ export function LiveConversationControls({
   const streamRef = useRef<MediaStream | null>(null)
   const screenRequestRef = useRef(false)
   const recognitionRef = useRef<Recognition | null>(null)
+  const stopRecognitionRef = useRef<() => void>(() => {})
   const resumeRef = useRef<() => void>(() => {})
   const mountedRef = useRef(true)
   const activeRef = useRef(false)
   const speakingRef = useRef(false)
   const speechGenerationRef = useRef(0)
+  const pendingSpeechRef = useRef(0)
   const readAnswersRef = useRef(true)
   const attachScreenRef = useRef(false)
   const restartRef = useRef<number | null>(null)
-  const onVoiceMessageRef = useRef(onVoiceMessage)
+  const voiceSessionRef = useRef<ReturnType<LiveConversationControlsProps['onVoiceStart']> | null>(null)
 
   useEffect(() => {
-    onVoiceMessageRef.current = onVoiceMessage
     readAnswersRef.current = readAnswers
     attachScreenRef.current = attachScreen
-  }, [attachScreen, onVoiceMessage, readAnswers])
+  }, [attachScreen, readAnswers])
 
   const captureScreen = async (): Promise<File | null> => {
     const stream = streamRef.current
@@ -82,16 +85,21 @@ export function LiveConversationControls({
     captureRef.current = captureScreen
     const speak = (text: string) => {
       if (!activeRef.current || !readAnswersRef.current || !('speechSynthesis' in window)) return
-      const generation = ++speechGenerationRef.current
-      window.speechSynthesis.cancel()
-      speakingRef.current = true
-      recognitionRef.current?.stop()
+      const generation = speechGenerationRef.current
+      if (!speakingRef.current) {
+        speakingRef.current = true
+        stopRecognitionRef.current()
+      }
+      pendingSpeechRef.current += 1
       const utterance = new SpeechSynthesisUtterance(text.slice(0, 8_000))
       utterance.lang = 'ja-JP'
       utterance.onend = utterance.onerror = () => {
         if (generation !== speechGenerationRef.current) return
-        speakingRef.current = false
-        resumeRef.current()
+        pendingSpeechRef.current -= 1
+        if (pendingSpeechRef.current === 0) {
+          speakingRef.current = false
+          resumeRef.current()
+        }
       }
       window.speechSynthesis.speak(utterance)
     }
@@ -102,7 +110,8 @@ export function LiveConversationControls({
       if (speakRef.current === speak) speakRef.current = null
       activeRef.current = false
       speechGenerationRef.current += 1
-      recognitionRef.current?.stop()
+      pendingSpeechRef.current = 0
+      stopRecognitionRef.current()
       window.speechSynthesis?.cancel()
       const stream = streamRef.current
       streamRef.current = null
@@ -111,16 +120,29 @@ export function LiveConversationControls({
     }
   }, [captureRef, speakRef])
 
-  const stopVoice = () => {
+  const stopVoice = useCallback(() => {
+    if (!activeRef.current) return
     activeRef.current = false
     setVoiceActive(false)
     speechGenerationRef.current += 1
+    pendingSpeechRef.current = 0
     speakingRef.current = false
     resumeRef.current = () => {}
     if (restartRef.current !== null) window.clearTimeout(restartRef.current)
-    recognitionRef.current?.stop()
+    stopRecognitionRef.current()
     window.speechSynthesis?.cancel()
-  }
+    voiceSessionRef.current?.onStop()
+    voiceSessionRef.current = null
+  }, [])
+
+  useEffect(() => {
+    stopVoiceRef.current = stopVoice
+    return () => {
+      stopVoiceRef.current = null
+      voiceSessionRef.current?.onStop()
+      voiceSessionRef.current = null
+    }
+  }, [stopVoice, stopVoiceRef])
 
   const startVoice = () => {
     const SpeechRecognitionApi =
@@ -130,12 +152,19 @@ export function LiveConversationControls({
       return
     }
     setError('')
+    const session = onVoiceStart()
+    voiceSessionRef.current = session
     activeRef.current = true
     setVoiceActive(true)
     const recognition = new SpeechRecognitionApi()
     recognition.continuous = true
     recognition.interimResults = false
     recognition.lang = 'ja-JP'
+    let draining = false
+    stopRecognitionRef.current = () => {
+      draining = true
+      recognition.stop()
+    }
     const restartRecognition = () => {
       if (!activeRef.current || speakingRef.current || recognitionRef.current !== recognition) return
       if (restartRef.current !== null) window.clearTimeout(restartRef.current)
@@ -144,12 +173,14 @@ export function LiveConversationControls({
         if (!activeRef.current || speakingRef.current || recognitionRef.current !== recognition) return
         try {
           recognition.start()
+          draining = false
         } catch {
           restartRef.current = window.setTimeout(() => {
             restartRef.current = null
             if (!activeRef.current || speakingRef.current || recognitionRef.current !== recognition) return
             try {
               recognition.start()
+              draining = false
             } catch {
               stopVoice()
               setError('音声認識を再開できませんでした。もう一度開始してください。')
@@ -160,16 +191,16 @@ export function LiveConversationControls({
     }
     resumeRef.current = restartRecognition
     recognition.onresult = (event) => {
-      if (!activeRef.current || speakingRef.current) return
       const transcript = Array.from({ length: event.results.length - event.resultIndex }, (_, index) => {
         const result = event.results[event.resultIndex + index]
         return result.isFinal ? result[0].transcript.trim() : ''
       })
         .filter(Boolean)
         .join(' ')
-      if (transcript) onVoiceMessageRef.current(transcript)
+      if (transcript) session.onMessage(transcript, draining || !activeRef.current || speakingRef.current)
     }
     recognition.onerror = (event) => {
+      if (recognitionRef.current !== recognition || !activeRef.current) return
       if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
         setError('マイクの使用が許可されませんでした。ブラウザーのサイト設定を確認してください。')
         stopVoice()
@@ -282,6 +313,7 @@ export function LiveConversationControls({
                 if (!e.target.checked) {
                   const wasSpeaking = speakingRef.current
                   speechGenerationRef.current += 1
+                  pendingSpeechRef.current = 0
                   window.speechSynthesis?.cancel()
                   speakingRef.current = false
                   if (wasSpeaking) resumeRef.current()
