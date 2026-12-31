@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError, formatDate, json } from '../api'
 import { quoteDraft } from '../automationRuns'
+import { insertVoiceDraft, type VoiceDraftBlock } from '../voiceDrafts'
 import {
   applyEvent,
   applyWaitingEvent,
@@ -57,12 +58,14 @@ let lastOpened: { kind: 'chat' | 'automation'; id: string } | null = null
 type Composer = { input: string; attachments: PendingAttachment[]; model: string | null }
 type VoiceTarget = { kind: 'new' } | { kind: 'conversation'; id: string }
 type VoiceSession = { target: VoiceTarget; generation: number; epoch: number; active: boolean }
-type QueuedVoiceMessage = { text: string; target: VoiceTarget; generation: number; epoch: number; session: VoiceSession }
+type QueuedVoiceMessage = { text: string; sequence: number; target: VoiceTarget; generation: number; epoch: number; session: VoiceSession }
 const NEW_CONVERSATION = ''
 // Files being read for a composer (key as in composerKeyRef), held against its limits until they are attached.
 type PendingRead = { key: string | null; count: number; bytes: number }
 const EMPTY_COMPOSER: Composer = { input: '', attachments: [], model: null }
 const composers = draftStore<Composer>()
+const voiceDraftBlocks = draftStore<VoiceDraftBlock>()
+let voiceSequence = 0
 // Kept outside the page: a read that ends after another tab was opened still counts until its files are attached,
 // also for the page shown when coming back.
 const pendingReads = new Map<symbol, PendingRead>()
@@ -76,22 +79,27 @@ function voiceTargetKey(target: VoiceTarget) {
   return target.kind === 'new' ? NEW_CONVERSATION : target.id
 }
 
-function keepVoiceDraft(target: VoiceTarget, text: string, epoch: number) {
-  applyComposerUpdate(voiceTargetKey(target), {
-    input: (current) => [text, current.trim()].filter(Boolean).join('\n\n'),
-  }, epoch)
-}
-
-function persistVoiceDraft(target: VoiceTarget, text: string, epoch: number) {
-  if (epoch !== draftEpoch()) return
-  const key = voiceTargetKey(target)
-  const current = composers.get(key) ?? EMPTY_COMPOSER
-  keepComposer(key, { ...current, input: [text, current.input.trim()].filter(Boolean).join('\n\n') })
+function keepVoiceDraft(message: QueuedVoiceMessage, persist = false) {
+  if (message.epoch !== draftEpoch()) return
+  const key = voiceTargetKey(message.target)
+  const previous = voiceDraftBlocks.get(key)
+  let recorded = false
+  const input = (current: string) => {
+    const result = insertVoiceDraft(current, previous, message)
+    if (!recorded) {
+      voiceDraftBlocks.set(key, result.block)
+      recorded = true
+    }
+    return result.input
+  }
+  if (persist) {
+    const current = composers.get(key) ?? EMPTY_COMPOSER
+    keepComposer(key, { ...current, input: input(current.input) })
+  } else applyComposerUpdate(key, { input }, message.epoch)
 }
 
 function restoreVoiceQueue(queueRef: { current: QueuedVoiceMessage[] }) {
-  for (const message of queueRef.current.splice(0))
-    persistVoiceDraft(message.target, message.text, message.epoch)
+  for (const message of queueRef.current.splice(0).reverse()) keepVoiceDraft(message, true)
 }
 
 type ComposerUpdate = {
@@ -233,6 +241,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
   const voiceSessionRef = useRef<VoiceSession | null>(null)
   const voiceQueueRef = useRef<QueuedVoiceMessage[]>([])
   const voiceSendingRef = useRef(false)
+  const pendingVoiceInputsRef = useRef(new Map<string, { turnId: string; question: string; choices: string[]; allowFreeform: boolean }>())
+  const spokenInputsRef = useRef(new Set<string>())
   const sendingRef = useRef(false)
   const voiceInFlightTargetRef = useRef<VoiceTarget | null>(null)
   const speechCutoffsRef = useRef(new Map<string, number>())
@@ -351,6 +361,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     if (!preserveVoice) stopVoiceRef.current?.()
     generationRef.current += 1
     turnIdRef.current = null
+    pendingVoiceInputsRef.current.clear()
+    spokenInputsRef.current.clear()
     setHistoryLoading(false)
     // What is shown next starts at its latest message; its content going back to the top is not the user scrolling up.
     followRef.current = true
@@ -427,6 +439,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
       sourceRef.current = source
       const ended = () => {
         if (turnIdRef.current === id) turnIdRef.current = null
+        pendingVoiceInputsRef.current.clear()
         setTurnId(null)
         setWaiting([])
         setStopping(false)
@@ -452,12 +465,25 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
             speakRef.current?.(ev.content)
           }
         }
+        if (ev.type === 'input_request') {
+          pendingVoiceInputsRef.current.set(ev.id, {
+            turnId: id, question: ev.question, choices: ev.choices, allowFreeform: ev.allow_freeform,
+          })
+          const cutoff = speechCutoffsRef.current.get(id) ?? -1
+          if (voiceSessionRef.current?.active && eventId > cutoff && !spokenInputsRef.current.has(ev.id)) {
+            spokenInputsRef.current.add(ev.id)
+            speakRef.current?.([ev.question, ...ev.choices].join('。'))
+          }
+        } else if (ev.type === 'input_result') {
+          pendingVoiceInputsRef.current.delete(ev.id)
+        }
         // A message sent with files from here shows their thumbnails (from the history, only their names).
         const thumbnails = ev.type === 'user' ? sentFilesRef.current.get(ev.id)?.files.map((f) => f.url) : undefined
         setItems((prev) => applyEvent(prev, ev, id, thumbnails))
         setWaiting((prev) => applyWaitingEvent(prev, ev))
         if (ev.type === 'user' || ev.type === 'unqueued') sentFilesRef.current.delete(ev.id)
         if (ev.type === 'end') {
+          pendingVoiceInputsRef.current.clear()
           speechCutoffsRef.current.delete(id)
           latestEventIdsRef.current.delete(id)
           source.close()
@@ -985,9 +1011,10 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     voice = false,
     captureScreen = true,
     voiceActive = () => true,
+    retryTurn?: string,
   ): Promise<boolean> => {
     const id = currentIdRef.current
-    const activeTurn = turnIdRef.current
+    const activeTurn = turnIdRef.current ?? retryTurn
     const generation = generationRef.current
     if ((!prompt && files.length === 0) || !id || !activeTurn || (!voice && followUpBlocked)) return false
     const requestFiles = [...files]
@@ -1082,7 +1109,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
           return false
         }
         const ok = window.confirm(`${e.message}\nこの内容を Copilot に送信しますか？（ファイルには保存されません）`)
-        if (ok) return await sendFollowUp(mode, true, prompt, requestFiles, false, false)
+        if (ok) return await sendFollowUp(mode, true, prompt, requestFiles, false, false, voiceActive, activeTurn)
         else restore()
         return false
       }
@@ -1104,13 +1131,55 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     voiceSendRef.current = { send, sendFollowUp }
   })
 
+  const answerVoiceInput = async (text: string, session: VoiceSession): Promise<boolean> => {
+    const pending = [...pendingVoiceInputsRef.current.entries()].find(([, request]) => request.turnId === turnIdRef.current)
+    if (!pending) return false
+    const [inputId, request] = pending
+    const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '')
+    const normalized = normalize(text)
+    let choiceIndex = request.choices.findIndex((choice) => normalize(choice) === normalized)
+    if (choiceIndex < 0) {
+      const ordinal = normalized.match(/^([1-9一二三四五六七八九])番(?:目)?$/)
+      const number = ordinal ? ('一二三四五六七八九'.indexOf(ordinal[1]) + 1 || Number(ordinal[1])) : 0
+      if (number > 0 && number <= request.choices.length) choiceIndex = number - 1
+    }
+    if (choiceIndex < 0 && !request.allowFreeform) {
+      setError('選択肢をそのまま話すか、画面で回答を選んでください。')
+      return false
+    }
+    const post = (confirmSensitive = false) => api(`/api/turns/${request.turnId}/inputs/${inputId}`, {
+      method: 'POST',
+      body: json({
+        answer: choiceIndex < 0 ? text : '',
+        freeform: choiceIndex < 0,
+        choice_index: choiceIndex < 0 ? undefined : choiceIndex,
+        confirm_sensitive: confirmSensitive,
+      }),
+    })
+    try {
+      if (!session.active || session.generation !== generationRef.current) return false
+      await post()
+      pendingVoiceInputsRef.current.delete(inputId)
+      return true
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 404 || e.status === 409)) pendingVoiceInputsRef.current.delete(inputId)
+      if (mountedRef.current) {
+        setError(e instanceof ApiError && e.code === 'sensitive_data'
+          ? `${e.message} 音声入力は送信していません。画面で確認してから送信してください。`
+          : (e as Error).message)
+      }
+      return false
+    }
+  }
+
   const sendVoiceMessage = async (text: string, session: VoiceSession, draftOnly: boolean) => {
     const { target, generation, epoch } = session
+    const queued: QueuedVoiceMessage = { text, sequence: voiceSequence++, target, generation, epoch, session }
     if (draftOnly || !session.active || generation !== generationRef.current || !mountedRef.current) {
-      keepVoiceDraft(target, text, epoch)
+      keepVoiceDraft(queued)
       return
     }
-    voiceQueueRef.current.push({ text, target, generation, epoch, session })
+    voiceQueueRef.current.push(queued)
     setVoiceQueued(voiceQueueRef.current.length)
     if (voiceSendingRef.current) return
     voiceSendingRef.current = true
@@ -1128,31 +1197,29 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         if (!sameTarget || !message.session.active) {
           if (mountedRef.current) {
             setError('会話を切り替えたため、音声入力を送信しませんでした。')
-            updateComposer(voiceTargetKey(message.target), {
-              input: (cur) => [message.text, cur.trim()].filter(Boolean).join('\n\n'),
-            })
-          } else keepVoiceDraft(message.target, message.text, message.epoch)
+          }
+          keepVoiceDraft(message)
           setVoiceQueued(voiceQueueRef.current.length)
           continue
         }
         voiceInFlightTargetRef.current = message.target
         let sent = false
         try {
-          sent = turnIdRef.current
+          sent = pendingVoiceInputsRef.current.size
+            ? await answerVoiceInput(message.text, message.session)
+            : turnIdRef.current
             ? await voiceSendRef.current.sendFollowUp('now', false, message.text, [], true, true, () => message.session.active)
             : await voiceSendRef.current.send(false, message.text, [], true, true, () => message.session.active)
         } catch (e) {
           if (mountedRef.current) setError((e as Error).message)
         }
         if (!mountedRef.current) {
-          if (!sent) keepVoiceDraft(voiceInFlightTargetRef.current ?? message.target, message.text, message.epoch)
+          if (!sent) keepVoiceDraft({ ...message, target: voiceInFlightTargetRef.current ?? message.target })
           voiceInFlightTargetRef.current = null
           break
         }
         if (!sent) {
-          updateComposer(voiceTargetKey(voiceInFlightTargetRef.current ?? message.target), {
-            input: (cur) => [message.text, cur.trim()].filter(Boolean).join('\n\n'),
-          })
+          keepVoiceDraft({ ...message, target: voiceInFlightTargetRef.current ?? message.target })
           setError((current) => current || '音声入力を送信できませんでした。入力欄に戻しました。')
         }
         voiceInFlightTargetRef.current = null
@@ -1173,14 +1240,25 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
       active: true,
     }
     voiceSessionRef.current = session
+    if (turnIdRef.current)
+      speechCutoffsRef.current.set(turnIdRef.current, latestEventIdsRef.current.get(turnIdRef.current) ?? -1)
+    queueMicrotask(() => {
+      if (!session.active) return
+      for (const [id, request] of pendingVoiceInputsRef.current) {
+        if (!spokenInputsRef.current.has(id)) {
+          spokenInputsRef.current.add(id)
+          speakRef.current?.([request.question, ...request.choices].join('。'))
+        }
+      }
+    })
     return {
       onMessage: (text: string, draftOnly: boolean) => void sendVoiceMessage(text, session, draftOnly),
       onStop: () => {
         session.active = false
         const remaining: QueuedVoiceMessage[] = []
-        for (const message of voiceQueueRef.current) {
-          if (message.session === session) keepVoiceDraft(message.target, message.text, message.epoch)
-          else remaining.push(message)
+        for (const message of [...voiceQueueRef.current].reverse()) {
+          if (message.session === session) keepVoiceDraft(message)
+          else remaining.unshift(message)
         }
         voiceQueueRef.current = remaining
         if (mountedRef.current) setVoiceQueued(remaining.length)
