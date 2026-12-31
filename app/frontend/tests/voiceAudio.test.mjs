@@ -102,6 +102,21 @@ test('resets the speech watchdog on start and boundaries while preserving queued
   assert.equal(recognition.starts, 2)
 })
 
+test('recovers after a full period of inactivity following a speech boundary', (t) => {
+  const { audio, recognition, spoken, errors, synthesis } = setup(t)
+  audio.start()
+  audio.speak('回答です。')
+  recognition.end()
+  t.mock.timers.tick(19_000)
+  spoken[0].onboundary()
+  t.mock.timers.tick(19_000)
+  assert.equal(synthesis.cancel.mock.callCount(), 0)
+  t.mock.timers.tick(1_000)
+  assert.equal(synthesis.cancel.mock.callCount(), 1)
+  assert.equal(errors.length, 1)
+  assert.equal(recognition.starts, 2)
+})
+
 test('ignores stale speech activity and recovers after inactivity', (t) => {
   const { audio, recognition, spoken, errors, synthesis } = setup(t)
   audio.start()
