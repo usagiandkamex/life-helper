@@ -41,5 +41,8 @@ def test_memory_skill_uses_consistent_dated_records():
     assert "## 現在" in skill and "## 履歴" in skill
     assert len(examples) == 2 and all(record.fullmatch(line) for line in examples)
     assert "`置換日: YYYY-MM-DD`" in skill
-    assert "`## 現在` だけを根拠" in BASE_RULES
+    assert "通常の回答では `## 現在` を使い" in BASE_RULES
     assert "`## 履歴` を参照してください" in BASE_RULES
+    for guidance in (BASE_RULES, skill):
+        assert "`## 現在` がない旧形式のファイル" in guidance
+        assert "更新済みの古い内容を除き、現行の事実を通常の回答にも使" in guidance
