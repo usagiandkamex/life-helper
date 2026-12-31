@@ -78,6 +78,7 @@ const finishedVoiceInputs = draftStore<boolean>()
 const finishedVoiceTurns = draftStore<boolean>()
 const conversationVoiceTurns = draftStore<string>()
 const sentVoiceMessages = draftStore<QueuedVoiceMessage>()
+const sentFiles = draftStore<SentFiles>()
 const restoredMessages = draftStore<boolean>()
 const heldEvents = new TurnEventHolds()
 let voiceSequence = 0
@@ -331,7 +332,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
   // resolving one would make an older, already shown approval look new again.
   const approvalsRef = useRef(new Set<string>())
   // By message id. Not across reloads: a message whose files are gone comes back without them.
-  const sentFilesRef = useRef(new Map<string, SentFiles>())
+  const sentFilesRef = useRef(sentFiles)
   // A message sent just as the answer ended starts the next turn, which is followed once the current one has ended.
   const nextTurnRef = useRef<(() => void) | null>(null)
   // Reopening what was open runs once per visit to this page (StrictMode runs effects twice).
@@ -1219,7 +1220,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
           res.turn_id, Math.max(speechCutoffsRef.current.get(res.turn_id) ?? -1, res.turn_id === activeTurn ? speechCutoff : -1),
         )
         // Even if another conversation was opened meanwhile: the files come back with the message if it is not sent.
-        if (res.message_id && requestFiles.length)
+        if (res.message_id && requestFiles.length && epochRef.current === draftEpoch())
           sentFilesRef.current.set(res.message_id, { conversationId: id, turnId: res.turn_id, files: requestFiles })
         if (res.message_id && voiceMessage && voiceMessage.epoch === draftEpoch())
           sentVoiceMessages.set(res.message_id, voiceMessage)
