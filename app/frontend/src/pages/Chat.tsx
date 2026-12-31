@@ -134,6 +134,21 @@ function finishVoiceInput(turnId: string, inputId: string, restore: boolean) {
   if (restore) for (const draft of drafts) keepComposerVoiceDraft(draft)
 }
 
+function submitInputDrafts(turnId: string, inputId: string, sequences: number[]) {
+  const epoch = draftEpoch()
+  heldEvents.holds += 1
+  return (sent: boolean) => {
+    if (sent && epoch === draftEpoch()) {
+      const key = `${turnId}:${inputId}`
+      const remaining = (voiceInputDrafts.get(key) ?? []).filter((draft) => !sequences.includes(draft.sequence))
+      voiceInputDrafts.set(key, remaining)
+      finishVoiceInput(turnId, inputId, true)
+    }
+    heldEvents.holds -= 1
+    if (heldEvents.holds === 0) for (const run of heldEvents.queue.splice(0)) run()
+  }
+}
+
 function restoreVoiceQueue(queueRef: { current: QueuedVoiceMessage[] }) {
   for (const message of queueRef.current.splice(0).reverse()) keepVoiceDraft(message, true)
 }
@@ -556,7 +571,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         } else if (ev.type === 'input_result') {
           pendingVoiceInputsRef.current.delete(ev.id)
           if (lastSpokenInputRef.current === ev.id) lastSpokenInputRef.current = null
-          finishVoiceInput(id, ev.id, ev.status !== 'answered')
+          finishVoiceInput(id, ev.id, true)
         }
         // A message sent with files from here shows their thumbnails (from the history, only their names).
         const thumbnails = ev.type === 'user' ? sentFilesRef.current.get(ev.id)?.files.map((f) => f.url) : undefined
@@ -1574,7 +1589,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
                 </div>
               )}
               {items.map((item, i) => (
-                <MessageItem key={i} item={item} onSchedule={(text) => navigate(`/automations?new=1&prompt=${encodeURIComponent(text)}`)} />
+                <MessageItem key={i} item={item} onSubmitInputDrafts={submitInputDrafts} onSchedule={(text) => navigate(`/automations?new=1&prompt=${encodeURIComponent(text)}`)} />
               ))}
             </>
           )}

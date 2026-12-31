@@ -17,7 +17,11 @@ function PostedAt({ at }: { at?: string }) {
   )
 }
 
-export function MessageItem({ item, onSchedule }: { item: Item; onSchedule?: (text: string) => void }) {
+export function MessageItem({ item, onSchedule, onSubmitInputDrafts }: {
+  item: Item
+  onSchedule?: (text: string) => void
+  onSubmitInputDrafts?: (turnId: string, inputId: string, sequences: number[]) => (sent: boolean) => void
+}) {
   switch (item.kind) {
     case 'user':
       return (
@@ -85,7 +89,9 @@ export function MessageItem({ item, onSchedule }: { item: Item; onSchedule?: (te
     case 'approval':
       return <ApprovalCard item={item} />
     case 'input':
-      return <UserInputCard item={item} />
+      return <UserInputCard item={item} onSubmitDrafts={
+        onSubmitInputDrafts && ((sequences) => onSubmitInputDrafts(item.turnId, item.id, sequences))
+      } />
     case 'note':
       return <p className="hint msg-note">{item.text}</p>
   }

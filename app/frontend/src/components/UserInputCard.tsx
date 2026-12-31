@@ -5,7 +5,10 @@ import { insertVoiceDraft, type VoiceDraftBlock } from '../voiceDrafts'
 
 const CUSTOM_ANSWER = '__custom__'
 
-export function UserInputCard({ item }: { item: UserInputItem }) {
+export function UserInputCard({ item, onSubmitDrafts }: {
+  item: UserInputItem
+  onSubmitDrafts?: (sequences: number[]) => (sent: boolean) => void
+}) {
   const initialDrafts = item.voiceDrafts ?? []
   const initialText = initialDrafts.map((draft) => draft.text).join('\n\n')
   const [selection, setSelection] = useState<number | string>(
@@ -44,6 +47,10 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
     if (sending || !answer.trim()) return
     setSending(true)
     setError('')
+    const finishDrafts = onSubmitDrafts?.(
+      isFreeform ? (item.voiceDrafts ?? []).filter((draft) => answer.includes(draft.text)).map((draft) => draft.sequence) : [],
+    )
+    let sent = false
     const send = (confirmSensitive = false) =>
       api(`/api/turns/${item.turnId}/inputs/${item.id}`, {
         method: 'POST',
@@ -57,13 +64,18 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
     try {
       try {
         await send()
+        sent = true
       } catch (e) {
         if (!(e instanceof ApiError && e.code === 'sensitive_data')) throw e
-        if (window.confirm(`${e.message}\nこの回答を Copilot に送信しますか？`)) await send(true)
+        if (window.confirm(`${e.message}\nこの回答を Copilot に送信しますか？`)) {
+          await send(true)
+          sent = true
+        }
       }
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 409)) setError((e as Error).message)
     } finally {
+      finishDrafts?.(sent)
       setSending(false)
     }
   }
