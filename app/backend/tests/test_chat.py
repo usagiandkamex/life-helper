@@ -1896,6 +1896,27 @@ def follow_up_with_files(client, h, conversation_id: str, mode: str, attachments
     return client.post(f"/api/conversations/{conversation_id}/turns", json=body, headers=h)
 
 
+def test_voice_requests_ask_for_a_preamble_without_changing_visible_text(client, ctx):
+    session = GatedAttachmentSession()
+    headers = {"x-csrf-token": sign_in(client, ctx)}
+    install_fake(ctx, session)
+    conversation_id = client.post("/api/conversations", json={}, headers=headers).json()["id"]
+    url = f"/api/conversations/{conversation_id}/turns"
+    first = client.post(url, json={"prompt": "画面を確認して", "voice": True}, headers=headers)
+    assert first.status_code == 200
+    assert first.json()["message"]["content"] == "画面を確認して"
+    turn_id = first.json()["turn_id"]
+    second = client.post(url, json={"prompt": "設定も調べて", "voice": True, "mode": "now"}, headers=headers)
+    assert second.status_code == 200
+    assert second.json()["turn_id"] == turn_id
+    wait_turn_done(ctx, turn_id)
+    assert session.display_prompts == ["画面を確認して", "設定も調べて"]
+    for prompt, spoken in zip(session.prompts, session.display_prompts, strict=True):
+        assert prompt.startswith(spoken)
+        assert "最初のツールを呼び出す前に" in prompt
+        assert "依頼をどう理解したかと次に何をするか" in prompt
+
+
 def test_messages_sent_while_answering_carry_their_attachments(client, ctx):
     session = GatedAttachmentSession()
     h, conversation_id, turn_id = start_gated_turn(client, ctx, session)
