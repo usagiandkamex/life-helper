@@ -755,12 +755,21 @@ class TurnManager:
 
     async def stream(self, turn: Turn, last_event_id: int = -1) -> AsyncIterator[str]:
         index = max(last_event_id + 1, 0)
+        replay_end = len(turn.events)
+        yield f'event: replay-start\ndata: {{"last_event_id": {replay_end - 1}}}\n\n'
+        replay_complete = False
         while True:
             waiter = turn.changed
             while index < len(turn.events):
+                if not replay_complete and index >= replay_end:
+                    yield "event: replay-complete\ndata: {}\n\n"
+                    replay_complete = True
                 payload = json.dumps(turn.events[index], ensure_ascii=False)
                 yield f"id: {index}\ndata: {payload}\n\n"
                 index += 1
+            if not replay_complete:
+                yield "event: replay-complete\ndata: {}\n\n"
+                replay_complete = True
             if turn.done and index >= len(turn.events):
                 return
             try:

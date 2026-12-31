@@ -37,6 +37,7 @@ export type UserInputItem = {
   allowFreeform: boolean
   status: 'pending' | 'answered' | 'cancelled' | 'expired'
   answer?: string
+  voiceDrafts?: { text: string; sequence: number }[]
 }
 
 export type Item =

@@ -174,7 +174,7 @@ def parse_sse(text: str) -> list[tuple[int, dict]]:
     out = []
     for block in text.split("\n\n"):
         lines = [line for line in block.splitlines() if line and not line.startswith(":")]
-        if not lines:
+        if not lines or any(line.startswith("event: ") for line in lines):
             continue
         eid = int(next(line for line in lines if line.startswith("id: "))[4:])
         data = json.loads(next(line for line in lines if line.startswith("data: "))[6:])
@@ -216,12 +216,15 @@ def test_chat_flow_with_sse_replay(client, ctx):
         f"/api/conversations/{conv['id']}/turns", json={"prompt": "ふるさと納税について"}, headers=h
     ).json()
     wait_turn_done(ctx, turn["turn_id"])
-    events = parse_sse(client.get(f"/api/turns/{turn['turn_id']}/events").text)
+    stream = client.get(f"/api/turns/{turn['turn_id']}/events").text
+    events = parse_sse(stream)
     types = [e["type"] for _, e in events]
     assert types[0] == "file_write"
     assert "tool_start" in types and "delta" in types and types[-2:] == ["done", "end"]
     assert "".join(e["text"] for _, e in events if e["type"] == "delta") == "やあ"
     assert [eid for eid, _ in events] == list(range(len(events)))
+    assert stream.startswith(f'event: replay-start\ndata: {{"last_event_id": {len(events) - 1}}}\n\n')
+    assert stream.endswith("event: replay-complete\ndata: {}\n\n")
 
     # Reconnecting with Last-Event-ID resumes after the given event.
     replay = parse_sse(client.get(f"/api/turns/{turn['turn_id']}/events", headers={"Last-Event-ID": "2"}).text)
@@ -236,6 +239,20 @@ def test_chat_flow_with_sse_replay(client, ctx):
 
     assert client.delete(f"/api/conversations/{conv['id']}", headers=h).status_code == 200
     assert fake.deleted == [conv["id"]]
+
+
+async def test_stream_marks_snapshot_before_live_events(ctx):
+    from life_helper.bootstrap import init_chat, init_core
+
+    init_core(ctx)
+    init_chat(ctx)
+    turn = SimpleNamespace(events=[{"type": "message", "content": "old"}], changed=asyncio.Event(), done=True)
+    stream = ctx.turns.stream(turn)
+    assert await anext(stream) == 'event: replay-start\ndata: {"last_event_id": 0}\n\n'
+    turn.events.append({"type": "message", "content": "new"})
+    assert '"old"' in await anext(stream)
+    assert await anext(stream) == "event: replay-complete\ndata: {}\n\n"
+    assert '"new"' in await anext(stream)
 
 
 def test_sub_agent_events_do_not_end_or_answer_the_turn(client, ctx):
@@ -349,7 +366,9 @@ async def test_busy_conversation_is_rejected(ctx):
         pass
     turn_id = ctx.turns.active_turn_id(conv.id)
     chunks = [c async for c in ctx.turns.stream(ctx.turns.get(turn_id))]
-    assert chunks[-1].startswith("id:") and '"end"' in chunks[-1]
+    events = [chunk for chunk in chunks if chunk.startswith("id:")]
+    assert events[-1].startswith("id:") and '"end"' in events[-1]
+    assert "event: replay-complete\ndata: {}\n\n" in chunks
     assert not ctx.turns.busy(conv.id)
 
 
