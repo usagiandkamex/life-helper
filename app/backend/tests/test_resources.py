@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
+
+from life_helper.copilot_integration.system_prompt import BASE_RULES
 
 RESOURCES = Path(__file__).resolve().parents[1] / "src" / "life_helper" / "resources"
 
@@ -28,3 +31,15 @@ def test_seed_and_params_present():
     for broker in ("sbi", "rakuten"):
         mapping = yaml.safe_load((RESOURCES / "broker_csv" / f"{broker}.yaml").read_text(encoding="utf-8"))
         assert set(mapping["required"]) <= set(mapping["columns"])
+
+
+def test_memory_skill_uses_consistent_dated_records():
+    skill = (RESOURCES / "skills" / "memory-keeper" / "SKILL.md").read_text(encoding="utf-8")
+    record = re.compile(r"^- .+ \| 記録日: \d{4}-\d{2}-\d{2} \| 出典: 会話(?: \| 期間: .+)?$")
+    examples = re.findall(r"`(- .+ \| 記録日: .+?)`", skill)
+
+    assert "## 現在" in skill and "## 履歴" in skill
+    assert len(examples) == 2 and all(record.fullmatch(line) for line in examples)
+    assert "`置換日: YYYY-MM-DD`" in skill
+    assert "`## 現在` だけを根拠" in BASE_RULES
+    assert "`## 履歴` を参照してください" in BASE_RULES
