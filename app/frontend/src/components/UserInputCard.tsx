@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, json } from '../api'
 import type { UserInputItem } from '../chatItems'
-import { insertVoiceDraft, type VoiceDraftBlock } from '../voiceDrafts'
+import { insertVoiceDraft, submittedVoiceDrafts, type VoiceDraftBlock } from '../voiceDrafts'
 
 const CUSTOM_ANSWER = '__custom__'
 
@@ -48,7 +48,7 @@ export function UserInputCard({ item, onSubmitDrafts }: {
     setSending(true)
     setError('')
     const finishDrafts = onSubmitDrafts?.(
-      isFreeform ? (item.voiceDrafts ?? []).filter((draft) => answer.includes(draft.text)).map((draft) => draft.sequence) : [],
+      isFreeform ? submittedVoiceDrafts(answer, item.voiceDrafts ?? []) : [],
     )
     let sent = false
     const send = (confirmSensitive = false) =>

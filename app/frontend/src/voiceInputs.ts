@@ -15,3 +15,25 @@ export function voiceInputTarget(
     if (request.turnId === turnId) return { id, turnId }
   }
 }
+
+export class TurnEventHolds {
+  private turns = new Map<string, { holds: number; queue: (() => void)[] }>()
+
+  hold(turnId: string): () => void {
+    const state = this.turns.get(turnId) ?? { holds: 0, queue: [] }
+    this.turns.set(turnId, state)
+    state.holds += 1
+    return () => {
+      state.holds -= 1
+      if (state.holds !== 0) return
+      this.turns.delete(turnId)
+      for (const run of state.queue) this.run(turnId, run)
+    }
+  }
+
+  run(turnId: string, run: () => void): void {
+    const state = this.turns.get(turnId)
+    if (state) state.queue.push(run)
+    else run()
+  }
+}

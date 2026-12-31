@@ -29,8 +29,8 @@ export function insertVoiceDraft(
   previous: VoiceDraftBlock | undefined,
   message: VoiceDraft,
 ): { input: string; block: VoiceDraftBlock } {
-  let index = previous ? current.indexOf(previous.text) : -1
-  while (previous && index >= 0) {
+  let index = previous?.text ? current.indexOf(previous.text) : -1
+  while (previous?.text && index >= 0) {
     const end = index + previous.text.length
     if ((index === 0 || current.slice(index - 2, index) === '\n\n') &&
         (end === current.length || current.slice(end, end + 2) === '\n\n')) break
@@ -42,4 +42,19 @@ export function insertVoiceDraft(
     ? current.slice(0, index) + text + current.slice(index + previous!.text.length)
     : [text, current.trim()].filter(Boolean).join('\n\n')
   return { input, block: { entries, text } }
+}
+
+export function submittedVoiceDrafts(answer: string, drafts: VoiceDraft[]): number[] {
+  const used: { start: number; end: number }[] = []
+  const sequences: number[] = []
+  for (const draft of drafts) {
+    if (!draft.text) continue
+    let start = answer.indexOf(draft.text)
+    while (start >= 0 && used.some((range) => start < range.end && start + draft.text.length > range.start))
+      start = answer.indexOf(draft.text, start + 1)
+    if (start < 0) continue
+    used.push({ start, end: start + draft.text.length })
+    sequences.push(draft.sequence)
+  }
+  return sequences
 }

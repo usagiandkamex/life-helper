@@ -4,7 +4,7 @@ import { api, ApiError, formatDate, json } from '../api'
 import { quoteDraft } from '../automationRuns'
 import { insertVoiceDraft, sequenceReturnedDrafts, type VoiceDraftBlock } from '../voiceDrafts'
 import { voiceChoiceIndex } from '../voiceChoices'
-import { insertVoiceInputDraft, voiceInputTarget } from '../voiceInputs'
+import { insertVoiceInputDraft, TurnEventHolds, voiceInputTarget } from '../voiceInputs'
 import {
   applyEvent,
   applyWaitingEvent,
@@ -59,7 +59,10 @@ let lastOpened: { kind: 'chat' | 'automation'; id: string } | null = null
 // model null: the model the conversation last answered with (or the default). NEW_CONVERSATION: one not created yet.
 type Composer = { input: string; attachments: PendingAttachment[]; model: string | null }
 type VoiceTarget = { kind: 'new' } | { kind: 'conversation'; id: string }
-type VoiceSession = { target: VoiceTarget; generation: number; epoch: number; active: boolean }
+type VoiceSession = {
+  target: VoiceTarget; generation: number; epoch: number; active: boolean
+  input?: { id: string; turnId: string }
+}
 type QueuedVoiceMessage = {
   text: string; sequence: number; target: VoiceTarget; generation: number; epoch: number; session: VoiceSession
   input?: { id: string; turnId: string }
@@ -76,7 +79,7 @@ const finishedVoiceTurns = draftStore<boolean>()
 const conversationVoiceTurns = draftStore<string>()
 const sentVoiceMessages = draftStore<QueuedVoiceMessage>()
 const restoredMessages = draftStore<boolean>()
-const heldEvents: { holds: number; queue: (() => void)[] } = { holds: 0, queue: [] }
+const heldEvents = new TurnEventHolds()
 let voiceSequence = 0
 let shownVoiceInput: ((turnId: string, inputId: string, drafts: QueuedVoiceMessage[]) => void) | null = null
 // Kept outside the page: a read that ends after another tab was opened still counts until its files are attached,
@@ -136,7 +139,7 @@ function finishVoiceInput(turnId: string, inputId: string, restore: boolean) {
 
 function submitInputDrafts(turnId: string, inputId: string, sequences: number[]) {
   const epoch = draftEpoch()
-  heldEvents.holds += 1
+  const release = heldEvents.hold(turnId)
   return (sent: boolean) => {
     if (sent && epoch === draftEpoch()) {
       const key = `${turnId}:${inputId}`
@@ -144,8 +147,7 @@ function submitInputDrafts(turnId: string, inputId: string, sequences: number[])
       voiceInputDrafts.set(key, remaining)
       finishVoiceInput(turnId, inputId, true)
     }
-    heldEvents.holds -= 1
-    if (heldEvents.holds === 0) for (const run of heldEvents.queue.splice(0)) run()
+    release()
   }
 }
 
@@ -471,7 +473,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
 
   // Messages the turn could not send go back to the composer, so they can be edited and sent again; their files too,
   // when this page still has them. finished: the sent files whose turn has ended, which are no longer needed.
-  const restoreUnsent = useCallback((unsent: UnsentMessage[] | undefined, finished: (sent: SentFiles) => boolean) => {
+  const restoreUnsent = useCallback((conversationId: string, unsent: UnsentMessage[] | undefined, finished: (sent: SentFiles) => boolean) => {
+    if (epochRef.current !== draftEpoch()) return
     const texts: string[] = []
     const returned: { text: string; voice?: QueuedVoiceMessage }[] = []
     const files: PendingAttachment[] = []
@@ -498,16 +501,19 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     } else {
       texts.push(...returned.map((entry) => entry.text))
     }
-    if (texts.length) setInput((cur) => [...texts, cur.trim()].filter(Boolean).join('\n\n'))
-    if (files.length) setAttachments((cur) => [...files, ...cur])
+    updateComposer(conversationId, {
+      ...(texts.length ? { input: (cur: string) => [...texts, cur.trim()].filter(Boolean).join('\n\n') } : {}),
+      ...(files.length ? { attachments: (cur: PendingAttachment[]) => [...files, ...cur] } : {}),
+    })
     const note = `送信できなかったメッセージ（${restoredCount} 件）を入力欄に戻しました。`
     const lostNote = lost ? `添付 ${lost} 件は戻せなかったため、もう一度添付してください。` : ''
     setItems((prev) => [...prev, { kind: 'note', text: note + lostNote }])
-  }, [])
+  }, [updateComposer])
 
   const attach = useCallback(
     (id: string, replayExisting = false) => {
       if (!mountedRef.current) return
+      const conversationId = currentIdRef.current
       sourceRef.current?.close()
       turnIdRef.current = id
       if (currentIdRef.current) conversationVoiceTurns.set(currentIdRef.current, id)
@@ -532,9 +538,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         next?.()
       }
       const handle = (run: () => void) => {
-        const held = heldEvents
-        if (held.holds > 0) held.queue.push(run)
-        else run()
+        heldEvents.run(id, run)
       }
       source.addEventListener('replay-start', (message) => handle(() => {
         if (sourceRef.current !== source || replayingRef.current !== id) return
@@ -602,7 +606,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
           speechCutoffsRef.current.delete(id)
           latestEventIdsRef.current.delete(id)
           source.close()
-          restoreUnsent(ev.unsent, (sent) => sent.turnId === id)
+          if (conversationId) restoreUnsent(conversationId, ev.unsent, (sent) => sent.turnId === id)
           ended()
         }
       })
@@ -652,9 +656,9 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         else {
           const restore = () => {
             if (generationRef.current === generation && mountedRef.current)
-              restoreUnsent(data.unsent, (sent) => sent.conversationId === id)
+              restoreUnsent(id, data.unsent, (sent) => sent.conversationId === id)
           }
-          if (heldEvents.holds) heldEvents.queue.push(restore)
+          if (previousTurn) heldEvents.run(previousTurn, restore)
           else restore()
         }
       } catch (e) {
@@ -1199,8 +1203,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         message_id?: string
         message?: { content: string; attachments: SentAttachment[]; at?: string }
       }
-      const held = heldEvents
-      held.holds += 1
+      const release = heldEvents.hold(activeTurn)
       try {
         res = await api<typeof res>(`/api/conversations/${id}/turns`, {
           method: 'POST',
@@ -1224,8 +1227,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         // the held events, whose end may put them back).
         if (!voice) updateComposer(id, { attachments: (cur) => cur.filter((a) => !requestFiles.includes(a)) })
       } finally {
-        held.holds -= 1
-        if (held.holds === 0) for (const run of held.queue.splice(0)) run()
+        release()
       }
       if (generationRef.current !== generation) return true
       if (res.message_id) return true // listed above the composer until Copilot takes it
@@ -1294,7 +1296,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         confirm_sensitive: confirmSensitive,
       }),
     })
-    heldEvents.holds += 1
+    const release = heldEvents.hold(request.turnId)
     try {
       if (!session.active || session.generation !== generationRef.current) return 'failed'
       await post()
@@ -1316,20 +1318,21 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
       }
       return 'failed'
     } finally {
-      heldEvents.holds -= 1
-      if (heldEvents.holds === 0) for (const run of heldEvents.queue.splice(0)) run()
+      release()
     }
   }
 
   const sendVoiceMessage = async (text: string, session: VoiceSession, draftOnly: boolean) => {
     const { target, generation, epoch } = session
+    const validSession = session.active && generation === generationRef.current && mountedRef.current &&
+      voiceTargetKey(target) === (currentIdRef.current ?? NEW_CONVERSATION)
     const queued: QueuedVoiceMessage = {
       text, sequence: voiceSequence++, target, generation, epoch, session,
-      input: voiceInputTarget(
+      input: validSession ? voiceInputTarget(
         pendingVoiceInputsRef.current, turnIdRef.current, replayingRef.current === turnIdRef.current, lastSpokenInputRef.current,
-      ),
+      ) : session.input,
     }
-    if (draftOnly || !session.active || generation !== generationRef.current || !mountedRef.current) {
+    if (draftOnly || !validSession) {
       keepVoiceDraft(queued)
       return
     }
@@ -1412,6 +1415,12 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     return {
       onMessage: (text: string, draftOnly: boolean) => void sendVoiceMessage(text, session, draftOnly),
       onStop: () => {
+        if (session.generation === generationRef.current &&
+            voiceTargetKey(session.target) === (currentIdRef.current ?? NEW_CONVERSATION)) {
+          session.input = voiceInputTarget(
+            pendingVoiceInputsRef.current, turnIdRef.current, replayingRef.current === turnIdRef.current, lastSpokenInputRef.current,
+          )
+        }
         session.active = false
         const remaining: QueuedVoiceMessage[] = []
         for (const message of [...voiceQueueRef.current].reverse()) {
