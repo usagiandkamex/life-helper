@@ -60,6 +60,11 @@ APPROVAL_REASONS = {
     "cancelled": "回答が中断・終了したため、書き込みませんでした",
 }
 FOLLOW_UP_MODES = ("now", "later")
+VOICE_PREAMBLE = (
+    "\n\n[音声会話] 調査や作業が必要な場合は、最初のツールを呼び出す前に、"
+    "依頼をどう理解したかと次に何をするかを、読み上げやすい短いメッセージで先に伝えてください。"
+    "その後に調査や作業を進め、必要な確認や承認は通常どおり行ってください。"
+)
 # Messages that may wait in a turn at once (「あとで送信」, and 「すぐに送信」 until it is handed to Copilot).
 MAX_WAITING_MESSAGES = 10
 IMAGE_HISTORY_TIMEOUT_SECONDS = 2
@@ -276,6 +281,7 @@ class TurnManager:
         attachments: PreparedAttachments | None = None,
         *,
         expected: Turn | None = None,
+        voice: bool = False,
     ) -> tuple[Turn, FollowUp] | None:
         """Hands a message to the turn answering in the conversation; None when it is not answering (any more).
 
@@ -294,10 +300,10 @@ class TurnManager:
             raise WaitingLimitError(f"送信待ちのメッセージは {MAX_WAITING_MESSAGES} 件までです")
         files = attachments or PreparedAttachments()
         message = FollowUp(id=uuid.uuid4().hex, text=text, mode=mode, attachments=files.items)
-        message.request = {"prompt": message.shown + files.text}
+        message.request = {"prompt": message.shown + files.text + (VOICE_PREAMBLE if voice else "")}
         if files.blobs:
             message.request["attachments"] = files.blobs
-        if files.text:
+        if files.text or voice:
             message.request["display_prompt"] = message.shown
         turn.follow_ups.append(message)
         self._emit(turn, self._message_event("queued", message))
@@ -464,8 +470,7 @@ class TurnManager:
             self.conversations.update(turn.conversation_id, started=True, model=model)
             unsubscribe = turn.active.session.on(lambda ev: self._on_event(turn, ev))
             try:
-                # Images go as blob attachments; other attached files are already text in the prompt. The typed
-                # text goes as the display prompt, so the history knows which part of the message the user wrote.
+                # The display prompt keeps attachment text and voice instructions out of the visible history.
                 extra = {"attachments": attachments} if attachments else {}
                 if display_prompt is not None:
                     extra["display_prompt"] = display_prompt

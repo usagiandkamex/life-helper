@@ -34,6 +34,7 @@ from .attachments import (
 from .events import GENERATED_IMAGE_NAME, history_from_events, posted_now, subagent_event
 from .manager import NoTokenError, SessionStateError
 from .turns import (
+    VOICE_PREAMBLE,
     ApprovalNotFoundError,
     ApprovalResolvedError,
     TurnBusyError,
@@ -77,6 +78,7 @@ class TurnBody(BaseModel):
     prompt: str = Field(default="", max_length=MAX_PROMPT_CHARS)
     model: str | None = None
     confirm_sensitive: bool = False
+    voice: bool = False
     attachments: list[AttachmentBody] = Field(default_factory=list, max_length=MAX_ATTACHMENTS)
     # Sent while the conversation answers: "now" joins the answer in progress, "later" waits until it is finished.
     # A conversation that is not answering (any more) starts a turn with it as usual.
@@ -386,6 +388,8 @@ async def _start_turn(
     prompt: str,
     model: str | None,
     attachments: PreparedAttachments | None = None,
+    *,
+    voice: bool = False,
 ) -> dict:
     conv = ctx.extras["conversations"].get(conversation_id)
     if conv is None:
@@ -401,11 +405,10 @@ async def _start_turn(
     try:
         turn = await ctx.turns.start(
             conversation_id,
-            shown + attachments.text,
+            shown + attachments.text + (VOICE_PREAMBLE if voice else ""),
             model or conv.model,
             attachments=attachments.blobs,
-            # Only the typed text is shown in the timeline: the file blocks stay out of the stored message.
-            display_prompt=shown if attachments.text else None,
+            display_prompt=shown if attachments.text or voice else None,
         )
     except TurnBusyError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, "the conversation is already answering") from e
@@ -470,7 +473,9 @@ async def start_turn(
                         {"code": "no_vision", "message": NO_VISION_WHILE_ANSWERING},
                     )
                 try:
-                    added = ctx.turns.add_message(conversation_id, body.prompt, body.mode, prepared, expected=answering)
+                    added = ctx.turns.add_message(
+                        conversation_id, body.prompt, body.mode, prepared, expected=answering, voice=body.voice
+                    )
                 except WaitingLimitError as e:
                     raise HTTPException(status.HTTP_409_CONFLICT, {"code": "waiting_limit", "message": str(e)}) from e
                 if added is not None:
@@ -480,7 +485,7 @@ async def start_turn(
     model = body.model or conv.model
     if prepared.blobs:
         await _reject_images_without_vision(ctx, model)
-    return await _start_turn(ctx, conversation_id, body.prompt, model, prepared)
+    return await _start_turn(ctx, conversation_id, body.prompt, model, prepared, voice=body.voice)
 
 
 @router.get("/turns/{turn_id}")
