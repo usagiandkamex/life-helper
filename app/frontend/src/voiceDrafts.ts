@@ -1,6 +1,29 @@
 export type VoiceDraft = { sequence: number; text: string }
 export type VoiceDraftBlock = { entries: VoiceDraft[]; text: string }
 
+export function sequenceReturnedDrafts(messages: { text: string; sequence?: number }[]): VoiceDraft[] {
+  const result: VoiceDraft[] = []
+  for (let i = 0; i < messages.length;) {
+    const message = messages[i]
+    if (message.sequence !== undefined) {
+      result.push({ text: message.text, sequence: message.sequence })
+      i += 1
+      continue
+    }
+    let end = i
+    while (end < messages.length && messages[end].sequence === undefined) end += 1
+    const next = messages[end]?.sequence
+    const previous = result.at(-1)?.sequence
+    const start = previous ?? (next === undefined ? 0 : next - 1)
+    const limit = next ?? start + 1
+    for (let j = i; j < end; j += 1) {
+      result.push({ text: messages[j].text, sequence: start + (limit - start) * (j - i + 1) / (end - i + 1) })
+    }
+    i = end
+  }
+  return result
+}
+
 export function insertVoiceDraft(
   current: string,
   previous: VoiceDraftBlock | undefined,

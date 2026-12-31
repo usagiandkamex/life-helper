@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { insertVoiceDraft } from '../src/voiceDrafts.ts'
+import { insertVoiceDraft, sequenceReturnedDrafts } from '../src/voiceDrafts.ts'
 
 test('restores utterances in order regardless of failure or stop order', () => {
   let state = insertVoiceDraft('existing draft', undefined, { sequence: 2, text: 'B' })
@@ -13,6 +13,15 @@ test('places a returned accepted utterance after an earlier failed one', () => {
   let state = insertVoiceDraft('typed', undefined, { sequence: 1, text: 'A' })
   state = insertVoiceDraft(state.input, state.block, { sequence: 2, text: 'B' })
   assert.equal(state.input, 'A\n\nB\n\ntyped')
+})
+
+test('preserves mixed returned messages while ordering earlier failed voice input', () => {
+  let state = insertVoiceDraft('', undefined, { sequence: 1, text: 'A' })
+  const messages = sequenceReturnedDrafts([
+    { text: 'typed before' }, { sequence: 2, text: 'B' }, { text: 'typed after' },
+  ])
+  for (const message of messages) state = insertVoiceDraft(state.input, state.block, message)
+  assert.equal(state.input, 'A\n\ntyped before\n\nB\n\ntyped after')
 })
 
 test('preserves surrounding edits and repeated utterances', () => {

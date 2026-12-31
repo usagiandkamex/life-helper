@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError, formatDate, json } from '../api'
 import { quoteDraft } from '../automationRuns'
-import { insertVoiceDraft, type VoiceDraftBlock } from '../voiceDrafts'
+import { insertVoiceDraft, sequenceReturnedDrafts, type VoiceDraftBlock } from '../voiceDrafts'
 import { voiceChoiceIndex } from '../voiceChoices'
 import { insertVoiceInputDraft, voiceInputTarget } from '../voiceInputs'
 import {
@@ -473,6 +473,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
   // when this page still has them. finished: the sent files whose turn has ended, which are no longer needed.
   const restoreUnsent = useCallback((unsent: UnsentMessage[] | undefined, finished: (sent: SentFiles) => boolean) => {
     const texts: string[] = []
+    const returned: { text: string; voice?: QueuedVoiceMessage }[] = []
     const files: PendingAttachment[] = []
     let lost = 0
     let restoredCount = 0
@@ -482,14 +483,21 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
       restoredCount += 1
       const voice = sentVoiceMessages.get(m.id)
       sentVoiceMessages.delete(m.id)
-      if (voice) keepComposerVoiceDraft(voice)
-      else texts.push(m.text)
+      returned.push({ text: m.text, voice })
       const sent = sentFilesRef.current.get(m.id)
       if (sent) files.push(...sent.files)
       else lost += m.attachments?.length ?? 0
     }
     for (const [id, sent] of sentFilesRef.current) if (finished(sent)) sentFilesRef.current.delete(id)
     if (restoredCount === 0) return
+    const anchor = returned.find((entry) => entry.voice)?.voice
+    if (anchor) {
+      const sequenced = sequenceReturnedDrafts(returned.map(({ text, voice }) => ({ text, sequence: voice?.sequence })))
+      for (let i = 0; i < returned.length; i += 1)
+        keepComposerVoiceDraft({ ...(returned[i].voice ?? anchor), ...sequenced[i] })
+    } else {
+      texts.push(...returned.map((entry) => entry.text))
+    }
     if (texts.length) setInput((cur) => [...texts, cur.trim()].filter(Boolean).join('\n\n'))
     if (files.length) setAttachments((cur) => [...files, ...cur])
     const note = `送信できなかったメッセージ（${restoredCount} 件）を入力欄に戻しました。`
