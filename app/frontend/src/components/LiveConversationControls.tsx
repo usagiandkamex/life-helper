@@ -204,6 +204,15 @@ export function LiveConversationControls({
       if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
         setError('マイクの使用が許可されませんでした。ブラウザーのサイト設定を確認してください。')
         stopVoice()
+      } else if (event.error === 'audio-capture' || event.error === 'language-not-supported' || event.error === 'network') {
+        stopVoice()
+        setError(
+          event.error === 'audio-capture'
+            ? 'マイクを利用できません。接続を確認して、もう一度開始してください。'
+            : event.error === 'language-not-supported'
+              ? 'この言語の音声認識に対応していません。'
+              : '音声認識のネットワークエラーが発生しました。接続を確認して、もう一度開始してください。',
+        )
       } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
         setError('音声を認識できませんでした。聞き取りを続けます。')
       }

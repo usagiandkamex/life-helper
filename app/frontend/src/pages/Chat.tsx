@@ -493,8 +493,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         if (msg.lastEventId !== '' && Number.isFinite(eventId))
           latestEventIdsRef.current.set(id, Math.max(latestEventIdsRef.current.get(id) ?? -1, eventId))
         if (ev.type === 'message') {
-          const cutoff = speechCutoffsRef.current.get(id)
-          if (replayingRef.current !== id && cutoff !== undefined && Number.isFinite(eventId) && eventId > cutoff) {
+          const cutoff = speechCutoffsRef.current.get(id) ?? -1
+          if (replayingRef.current !== id && Number.isFinite(eventId) && eventId > cutoff && ev.content.trim()) {
             speechCutoffsRef.current.set(id, eventId)
             speakRef.current?.(ev.content)
           }
