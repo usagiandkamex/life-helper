@@ -131,9 +131,10 @@ export function LiveConversationControls({
     setError('')
     const session = onVoiceStart()
     voiceSessionRef.current = session
+    const synthesis = typeof SpeechSynthesisUtterance === 'function' ? window.speechSynthesis : undefined
     const audio = createVoiceAudio({
-      recognition: new SpeechRecognitionApi(),
-      synthesis: typeof SpeechSynthesisUtterance === 'function' ? window.speechSynthesis : undefined,
+      createRecognition: () => new SpeechRecognitionApi(),
+      synthesis,
       createUtterance: (text) => new SpeechSynthesisUtterance(text),
       visibility: document,
       onMessage: session.onMessage,
@@ -146,8 +147,7 @@ export function LiveConversationControls({
     })
     audioRef.current = audio
     // Start the first playback inside the user gesture, before replies arrive over SSE.
-    if (readAnswersRef.current && window.speechSynthesis && typeof SpeechSynthesisUtterance === 'function')
-      audio.speak('音声会話を開始します。')
+    if (readAnswersRef.current && synthesis) audio.speak('音声会話を開始します。')
     else audio.start()
   }
 
@@ -270,7 +270,7 @@ export function LiveConversationControls({
       {queuedMessages > 0 && <p className="hint" role="status">音声メッセージを送信中または送信待ち：{queuedMessages} 件</p>}
       {screenActive && (
         <p className="hint">
-          画面は常時送信されません。「質問に画面を添付」を選ぶと、送信時の静止画が会話に保存されます。画像は機微情報チェックの対象外です。
+          別画面に移る前に、必要なら「質問に画面を添付」をオンにしてください。送信時の静止画だけが会話に保存されます。画像は機微情報チェックの対象外です。
         </p>
       )}
       {error && <p className="live-error" role="status">{error}</p>}

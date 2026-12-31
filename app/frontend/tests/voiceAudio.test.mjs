@@ -22,6 +22,7 @@ function setup(t) {
     stop() {
       this.stops += 1
     },
+    abort: t.mock.fn(),
     end() {
       this.running = false
       this.onend()
@@ -30,19 +31,22 @@ function setup(t) {
       this.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript } }] })
     },
   }
+  const replacement = { ...recognition }
+  const createRecognition = t.mock.fn(() => recognition)
+  createRecognition.mock.mockImplementationOnce(() => replacement, 1)
   const synthesis = { speak: (utterance) => spoken.push(utterance), resume() {}, cancel: t.mock.fn() }
   const audio = createVoiceAudio({
-    recognition, synthesis, visibility, createUtterance: (text) => ({ text }),
+    createRecognition, synthesis, visibility, createUtterance: (text) => ({ text }),
     onMessage: (...message) => heard.push(message),
     onStatus: (status) => statuses.push(status),
     onError: (message) => errors.push(message),
     onFatal: (message) => assert.fail(message),
   })
   t.after(() => audio.stop())
-  return { audio, recognition, visibility, synthesis, spoken, heard, errors, statuses }
+  return { audio, recognition, replacement, visibility, synthesis, spoken, heard, errors, statuses }
 }
 
-test('reads consecutive replies and hears the next turn only after speech and mic shutdown finish', (t) => {
+test('waits for the mic to stop before reading consecutive replies, then hears the next turn', (t) => {
   const { audio, recognition, spoken, heard } = setup(t)
   audio.start()
   recognition.hear('最初の質問')
@@ -50,16 +54,15 @@ test('reads consecutive replies and hears the next turn only after speech and mi
   audio.speak('設定を確認しました。')
   assert.equal(recognition.stops, 1)
   recognition.hear('停止直前の発話')
+  assert.equal(spoken.length, 0)
+  recognition.end()
   assert.deepEqual(spoken.map((utterance) => utterance.text), ['先に設定を確認します。'])
   spoken[0].onend()
-  spoken[1].onend()
   assert.equal(recognition.starts, 1)
-  recognition.end()
-  t.mock.timers.tick(300)
+  spoken[1].onend()
   recognition.hear('次の質問')
   audio.speak('次の回答です。')
   recognition.end()
-  t.mock.timers.tick(300)
   assert.equal(recognition.starts, 2)
   spoken[2].onend()
   assert.equal(recognition.starts, 3)
@@ -71,14 +74,28 @@ test('recovers the microphone if playback hangs, even when the answer arrives in
   audio.start()
   visibility.hidden = true
   audio.speak('長い回答'.repeat(100))
-  assert.ok(spoken[0].text.length <= 80)
   recognition.end()
+  assert.ok(spoken[0].text.length <= 80)
   t.mock.timers.tick(20_000)
   assert.equal(synthesis.cancel.mock.callCount(), 1)
   assert.equal(errors.length, 1)
   assert.equal(recognition.starts, 2)
   spoken[0].onend()
   assert.equal(spoken.length, 1)
+})
+
+test('recovers with a fresh microphone if the browser never acknowledges stop', (t) => {
+  const { audio, recognition, replacement, spoken, heard } = setup(t)
+  audio.start()
+  audio.speak('回答です。')
+  t.mock.timers.tick(1_500)
+  assert.equal(recognition.abort.mock.callCount(), 1)
+  assert.equal(recognition.onresult, null)
+  assert.equal(spoken.length, 1)
+  spoken[0].onend()
+  replacement.hear('次の発話')
+  assert.equal(replacement.starts, 1)
+  assert.deepEqual(heard, [['次の発話', false]])
 })
 
 test('resumes when the browser returns from a background microphone restriction, but not after stop', (t) => {
