@@ -180,6 +180,11 @@ export function createVoiceAudio({
     const current = createUtterance(text)
     utterance = current
     current.lang = 'ja-JP'
+    const resetWatchdog = () => {
+      if (utterance !== current) return
+      clearTimeout(watchdog)
+      watchdog = setTimeout(() => finish(true), SPEECH_TIMEOUT_MS)
+    }
     const finish = (failed: boolean) => {
       if (utterance !== current) return
       clearTimeout(watchdog)
@@ -193,10 +198,12 @@ export function createVoiceAudio({
     }
     current.onend = () => finish(false)
     current.onerror = () => finish(true)
+    current.onstart = resetWatchdog
+    current.onboundary = resetWatchdog
     onStatus('speaking')
     const play = () => {
       // Some voices stop without emitting end/error. Never leave the mic paused indefinitely.
-      watchdog = setTimeout(() => finish(true), SPEECH_TIMEOUT_MS)
+      resetWatchdog()
       try {
         synthesis.resume()
         synthesis.speak(current)
