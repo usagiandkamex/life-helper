@@ -1,19 +1,43 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, json } from '../api'
 import type { UserInputItem } from '../chatItems'
+import { insertVoiceDraft, type VoiceDraftBlock } from '../voiceDrafts'
 
 const CUSTOM_ANSWER = '__custom__'
 
 export function UserInputCard({ item }: { item: UserInputItem }) {
+  const initialDrafts = item.voiceDrafts ?? []
+  const initialText = initialDrafts.map((draft) => draft.text).join('\n\n')
   const [selection, setSelection] = useState<number | string>(
-    item.voiceDraft && item.allowFreeform ? CUSTOM_ANSWER : item.choices.length ? 0 : item.allowFreeform ? CUSTOM_ANSWER : '',
+    initialDrafts.length && item.allowFreeform ? CUSTOM_ANSWER : item.choices.length ? 0 : item.allowFreeform ? CUSTOM_ANSWER : '',
   )
-  const [customAnswer, setCustomAnswer] = useState(item.voiceDraft?.text ?? '')
+  const [customAnswer, setCustomAnswer] = useState(initialText)
+  const answerRef = useRef(initialText)
+  const blockRef = useRef<VoiceDraftBlock | undefined>(
+    initialDrafts.length ? { entries: initialDrafts, text: initialText } : undefined,
+  )
+  const seenDraftsRef = useRef(new Set(initialDrafts.map((draft) => draft.sequence)))
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
   const isFreeform = !item.choices.length || selection === CUSTOM_ANSWER
   const choiceIndex = typeof selection === 'number' ? selection : -1
   const answer = isFreeform ? customAnswer : item.choices[choiceIndex] ?? ''
+
+  useEffect(() => {
+    let updated = false
+    for (const draft of item.voiceDrafts ?? []) {
+      if (seenDraftsRef.current.has(draft.sequence)) continue
+      seenDraftsRef.current.add(draft.sequence)
+      const result = insertVoiceDraft(answerRef.current, blockRef.current, draft)
+      answerRef.current = result.input
+      blockRef.current = result.block
+      updated = true
+    }
+    if (updated) {
+      setCustomAnswer(answerRef.current)
+      if (item.allowFreeform) setSelection(CUSTOM_ANSWER)
+    }
+  }, [item.voiceDrafts, item.allowFreeform])
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -95,12 +119,16 @@ export function UserInputCard({ item }: { item: UserInputItem }) {
         <textarea
           aria-label="回答"
           value={customAnswer}
-          onChange={(e) => setCustomAnswer(e.target.value)}
+          onChange={(e) => {
+            answerRef.current = e.target.value
+            setCustomAnswer(e.target.value)
+          }}
           disabled={sending}
           rows={2}
           autoFocus={isFreeform}
         />
       )}
+      {!item.allowFreeform && customAnswer && <p className="hint">未送信の音声入力：{customAnswer}</p>}
       <div className="user-input-actions">
         <button className="button primary small" type="submit" disabled={sending || !answer.trim()}>
           {sending ? '送信中…' : '回答する'}

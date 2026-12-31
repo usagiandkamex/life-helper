@@ -4,7 +4,7 @@ import { api, ApiError, formatDate, json } from '../api'
 import { quoteDraft } from '../automationRuns'
 import { insertVoiceDraft, type VoiceDraftBlock } from '../voiceDrafts'
 import { voiceChoiceIndex } from '../voiceChoices'
-import { voiceInputTarget } from '../voiceInputs'
+import { insertVoiceInputDraft, voiceInputTarget } from '../voiceInputs'
 import {
   applyEvent,
   applyWaitingEvent,
@@ -70,8 +70,15 @@ type PendingRead = { key: string | null; count: number; bytes: number }
 const EMPTY_COMPOSER: Composer = { input: '', attachments: [], model: null }
 const composers = draftStore<Composer>()
 const voiceDraftBlocks = draftStore<VoiceDraftBlock>()
-const voiceInputDrafts = draftStore<QueuedVoiceMessage>()
+const voiceInputDrafts = draftStore<QueuedVoiceMessage[]>()
+const finishedVoiceInputs = draftStore<boolean>()
+const finishedVoiceTurns = draftStore<boolean>()
+const conversationVoiceTurns = draftStore<string>()
+const sentVoiceMessages = draftStore<QueuedVoiceMessage>()
+const restoredMessages = draftStore<boolean>()
+const heldEvents: { holds: number; queue: (() => void)[] } = { holds: 0, queue: [] }
 let voiceSequence = 0
+let shownVoiceInput: ((turnId: string, inputId: string, drafts: QueuedVoiceMessage[]) => void) | null = null
 // Kept outside the page: a read that ends after another tab was opened still counts until its files are attached,
 // also for the page shown when coming back.
 const pendingReads = new Map<symbol, PendingRead>()
@@ -85,7 +92,7 @@ function voiceTargetKey(target: VoiceTarget) {
   return target.kind === 'new' ? NEW_CONVERSATION : target.id
 }
 
-function keepVoiceDraft(message: QueuedVoiceMessage, persist = false) {
+function keepComposerVoiceDraft(message: QueuedVoiceMessage, persist = false) {
   if (message.epoch !== draftEpoch()) return
   const key = voiceTargetKey(message.target)
   const previous = voiceDraftBlocks.get(key)
@@ -102,6 +109,29 @@ function keepVoiceDraft(message: QueuedVoiceMessage, persist = false) {
     const current = composers.get(key) ?? EMPTY_COMPOSER
     keepComposer(key, { ...current, input: input(current.input) })
   } else applyComposerUpdate(key, { input }, message.epoch)
+}
+
+function keepVoiceDraft(message: QueuedVoiceMessage, persist = false) {
+  if (message.epoch !== draftEpoch()) return
+  if (message.input) {
+    const { turnId, id } = message.input
+    const key = `${turnId}:${id}`
+    if (!finishedVoiceInputs.has(key) && !finishedVoiceTurns.has(turnId)) {
+      const drafts = insertVoiceInputDraft(voiceInputDrafts.get(key) ?? [], message)
+      voiceInputDrafts.set(key, drafts)
+      shownVoiceInput?.(turnId, id, drafts)
+      return
+    }
+  }
+  keepComposerVoiceDraft(message, persist)
+}
+
+function finishVoiceInput(turnId: string, inputId: string, restore: boolean) {
+  const key = `${turnId}:${inputId}`
+  finishedVoiceInputs.set(key, true)
+  const drafts = voiceInputDrafts.get(key) ?? []
+  voiceInputDrafts.delete(key)
+  if (restore) for (const draft of drafts) keepComposerVoiceDraft(draft)
 }
 
 function restoreVoiceQueue(queueRef: { current: QueuedVoiceMessage[] }) {
@@ -283,13 +313,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
   // Approvals already brought into view. Several writes can wait at once, so the latest pending one is not enough:
   // resolving one would make an older, already shown approval look new again.
   const approvalsRef = useRef(new Set<string>())
-  // Unsent messages already put back into the composer: both the turn's end and the conversation report them.
-  const restoredRef = useRef(new Set<string>())
   // By message id. Not across reloads: a message whose files are gone comes back without them.
   const sentFilesRef = useRef(new Map<string, SentFiles>())
-  // While a message sent during the answer is being posted, the turn's events wait: its user or end event can arrive
-  // before the response that tells which files belong to it.
-  const heldEventsRef = useRef<{ holds: number; queue: (() => void)[] }>({ holds: 0, queue: [] })
   // A message sent just as the answer ended starts the next turn, which is followed once the current one has ended.
   const nextTurnRef = useRef<(() => void) | null>(null)
   // Reopening what was open runs once per visit to this page (StrictMode runs effects twice).
@@ -368,6 +393,19 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     }
   }, [showReading])
 
+  useEffect(() => {
+    const show = (turnId: string, inputId: string, drafts: QueuedVoiceMessage[]) => {
+      setItems((items) => items.map((item) =>
+        item.kind === 'input' && item.id === inputId && item.turnId === turnId && item.status === 'pending'
+          ? { ...item, voiceDrafts: drafts } : item,
+      ))
+    }
+    shownVoiceInput = show
+    return () => {
+      if (shownVoiceInput === show) shownVoiceInput = null
+    }
+  }, [])
+
   const selectConversation = useCallback((id: string | null, preserveVoice = false) => {
     if (!preserveVoice) stopVoiceRef.current?.()
     generationRef.current += 1
@@ -422,19 +460,24 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     const texts: string[] = []
     const files: PendingAttachment[] = []
     let lost = 0
+    let restoredCount = 0
     for (const m of unsent ?? []) {
-      if (restoredRef.current.has(m.id)) continue
-      restoredRef.current.add(m.id)
-      texts.push(m.text)
+      if (restoredMessages.has(m.id)) continue
+      restoredMessages.set(m.id, true)
+      restoredCount += 1
+      const voice = sentVoiceMessages.get(m.id)
+      sentVoiceMessages.delete(m.id)
+      if (voice) keepComposerVoiceDraft(voice)
+      else texts.push(m.text)
       const sent = sentFilesRef.current.get(m.id)
       if (sent) files.push(...sent.files)
       else lost += m.attachments?.length ?? 0
     }
     for (const [id, sent] of sentFilesRef.current) if (finished(sent)) sentFilesRef.current.delete(id)
-    if (texts.length === 0) return
-    setInput((cur) => [...texts, cur.trim()].filter(Boolean).join('\n\n'))
+    if (restoredCount === 0) return
+    if (texts.length) setInput((cur) => [...texts, cur.trim()].filter(Boolean).join('\n\n'))
     if (files.length) setAttachments((cur) => [...files, ...cur])
-    const note = `送信できなかったメッセージ（${texts.length} 件）を入力欄に戻しました。`
+    const note = `送信できなかったメッセージ（${restoredCount} 件）を入力欄に戻しました。`
     const lostNote = lost ? `添付 ${lost} 件は戻せなかったため、もう一度添付してください。` : ''
     setItems((prev) => [...prev, { kind: 'note', text: note + lostNote }])
   }, [])
@@ -444,6 +487,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
       if (!mountedRef.current) return
       sourceRef.current?.close()
       turnIdRef.current = id
+      if (currentIdRef.current) conversationVoiceTurns.set(currentIdRef.current, id)
       setTurnId(id)
       setWaiting([]) // the replay below lists them again
       setStopping(false)
@@ -465,7 +509,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         next?.()
       }
       const handle = (run: () => void) => {
-        const held = heldEventsRef.current
+        const held = heldEvents
         if (held.holds > 0) held.queue.push(run)
         else run()
       }
@@ -512,23 +556,25 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         } else if (ev.type === 'input_result') {
           pendingVoiceInputsRef.current.delete(ev.id)
           if (lastSpokenInputRef.current === ev.id) lastSpokenInputRef.current = null
-          const draft = voiceInputDrafts.get(`${id}:${ev.id}`)
-          if (draft && ev.status !== 'answered') keepVoiceDraft(draft)
-          voiceInputDrafts.delete(`${id}:${ev.id}`)
+          finishVoiceInput(id, ev.id, ev.status !== 'answered')
         }
         // A message sent with files from here shows their thumbnails (from the history, only their names).
         const thumbnails = ev.type === 'user' ? sentFilesRef.current.get(ev.id)?.files.map((f) => f.url) : undefined
         setItems((prev) => {
           const next = applyEvent(prev, ev, id, thumbnails)
           if (ev.type !== 'input_request') return next
-          const voiceDraft = voiceInputDrafts.get(`${id}:${ev.id}`)
-          return voiceDraft ? next.map((item) =>
-            item.kind === 'input' && item.id === ev.id && item.turnId === id ? { ...item, voiceDraft } : item,
+          const voiceDrafts = voiceInputDrafts.get(`${id}:${ev.id}`)
+          return voiceDrafts ? next.map((item) =>
+            item.kind === 'input' && item.id === ev.id && item.turnId === id ? { ...item, voiceDrafts } : item,
           ) : next
         })
         setWaiting((prev) => applyWaitingEvent(prev, ev))
-        if (ev.type === 'user' || ev.type === 'unqueued') sentFilesRef.current.delete(ev.id)
+        if (ev.type === 'user' || ev.type === 'unqueued') {
+          sentFilesRef.current.delete(ev.id)
+          sentVoiceMessages.delete(ev.id)
+        }
         if (ev.type === 'end') {
+          finishedVoiceTurns.set(id, true)
           pendingVoiceInputsRef.current.clear()
           speechCutoffsRef.current.delete(id)
           latestEventIdsRef.current.delete(id)
@@ -564,11 +610,15 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         // A slower answer must not replace what was opened since; after this page was left, the page shown when
         // coming back opens it again (and puts back what was not sent).
         if (generationRef.current !== generation || !mountedRef.current) return
-        for (const [key, draft] of voiceInputDrafts) {
+        const previousTurn = conversationVoiceTurns.get(id)
+        if (previousTurn && (!data.busy || previousTurn !== data.turn_id)) finishedVoiceTurns.set(previousTurn, true)
+        for (const [key, drafts] of voiceInputDrafts) {
+          const draft = drafts[0]
           if (draft.target.kind === 'conversation' && draft.target.id === id &&
               (!data.busy || draft.input?.turnId !== data.turn_id)) {
-            keepVoiceDraft(draft)
             voiceInputDrafts.delete(key)
+            finishedVoiceInputs.set(key, true)
+            for (const entry of drafts) keepComposerVoiceDraft(entry)
           }
         }
         // The whole history arrives at once, so it is shown at its end instead of scrolled there.
@@ -576,7 +626,14 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         setItems(fromHistory(data.messages))
         if (data.busy && data.turn_id) attach(data.turn_id, true)
         // The turn ended while this conversation was not followed.
-        else restoreUnsent(data.unsent, (sent) => sent.conversationId === id)
+        else {
+          const restore = () => {
+            if (generationRef.current === generation && mountedRef.current)
+              restoreUnsent(data.unsent, (sent) => sent.conversationId === id)
+          }
+          if (heldEvents.holds) heldEvents.queue.push(restore)
+          else restore()
+        }
       } catch (e) {
         // A conversation deleted elsewhere must not be opened again every time this page is shown.
         if (e instanceof ApiError && e.status === 404 && lastOpened?.id === id) lastOpened = null
@@ -1069,6 +1126,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     captureScreen = true,
     voiceActive = () => true,
     retryTurn?: string,
+    voiceMessage?: QueuedVoiceMessage,
   ): Promise<boolean> => {
     const id = currentIdRef.current
     const activeTurn = turnIdRef.current ?? retryTurn
@@ -1118,7 +1176,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         message_id?: string
         message?: { content: string; attachments: SentAttachment[]; at?: string }
       }
-      const held = heldEventsRef.current
+      const held = heldEvents
       held.holds += 1
       try {
         res = await api<typeof res>(`/api/conversations/${id}/turns`, {
@@ -1137,6 +1195,8 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         // Even if another conversation was opened meanwhile: the files come back with the message if it is not sent.
         if (res.message_id && requestFiles.length)
           sentFilesRef.current.set(res.message_id, { conversationId: id, turnId: res.turn_id, files: requestFiles })
+        if (res.message_id && voiceMessage && voiceMessage.epoch === draftEpoch())
+          sentVoiceMessages.set(res.message_id, voiceMessage)
         // The server has them now, also when another conversation was opened meanwhile; this comes first (and before
         // the held events, whose end may put them back).
         if (!voice) updateComposer(id, { attachments: (cur) => cur.filter((a) => !requestFiles.includes(a)) })
@@ -1211,24 +1271,20 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         confirm_sensitive: confirmSensitive,
       }),
     })
+    heldEvents.holds += 1
     try {
       if (!session.active || session.generation !== generationRef.current) return 'failed'
       await post()
       pendingVoiceInputsRef.current.delete(inputId)
+      if (message.epoch === draftEpoch()) finishVoiceInput(request.turnId, inputId, true)
       return 'sent'
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 404 || e.status === 409)) pendingVoiceInputsRef.current.delete(inputId)
+      if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
+        pendingVoiceInputsRef.current.delete(inputId)
+        if (message.epoch === draftEpoch()) finishVoiceInput(request.turnId, inputId, true)
+      }
       if (e instanceof ApiError && e.code === 'sensitive_data' && message.epoch === draftEpoch()) {
-        if (generationRef.current === message.generation && !pendingVoiceInputsRef.current.has(inputId)) {
-          keepVoiceDraft(message)
-          return 'restored'
-        }
-        const voiceDraft = message
-        voiceInputDrafts.set(`${request.turnId}:${inputId}`, voiceDraft)
-        if (mountedRef.current) setItems((items) => items.map((item) =>
-          item.kind === 'input' && item.id === inputId && item.turnId === request.turnId
-            ? { ...item, voiceDraft } : item,
-        ))
+        keepVoiceDraft(message)
         if (mountedRef.current) setError(`${e.message} 確認質問の回答欄に戻しました。`)
         return 'restored'
       }
@@ -1236,6 +1292,9 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
         setError((e as Error).message)
       }
       return 'failed'
+    } finally {
+      heldEvents.holds -= 1
+      if (heldEvents.holds === 0) for (const run of heldEvents.queue.splice(0)) run()
     }
   }
 
@@ -1280,7 +1339,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
           sent = message.input
             ? (await answerVoiceInput(message)) !== 'failed'
             : turnIdRef.current
-            ? await voiceSendRef.current.sendFollowUp('now', false, message.text, [], true, true, () => message.session.active)
+            ? await voiceSendRef.current.sendFollowUp('now', false, message.text, [], true, true, () => message.session.active, undefined, message)
             : await voiceSendRef.current.send(false, message.text, [], true, true, () => message.session.active)
         } catch (e) {
           if (mountedRef.current) setError((e as Error).message)

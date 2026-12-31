@@ -10,10 +10,11 @@ test('restored voice answer appears in the clarification freeform field', async 
     const { UserInputCard } = await server.ssrLoadModule('/src/components/UserInputCard.tsx')
     const item = {
       kind: 'input', id: 'input', turnId: 'turn', question: 'Question?',
-      choices: ['yes'], allowFreeform: true, status: 'pending', voiceDraft: { text: 'answer', sequence: 1 },
+      choices: ['yes'], allowFreeform: true, status: 'pending',
+      voiceDrafts: [{ text: 'answer', sequence: 1 }, { text: 'second', sequence: 2 }],
     }
     const html = renderToStaticMarkup(createElement(UserInputCard, { item }))
-    assert.match(html, /<textarea[^>]*>answer<\/textarea>/)
+    assert.match(html, /<textarea[^>]*>answer\n\nsecond<\/textarea>/)
     assert.match(html, /<input(?=[^>]*value="__custom__")(?=[^>]*checked="")[^>]*>/)
   } finally {
     await server.close()

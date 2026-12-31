@@ -1,6 +1,13 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { voiceInputTarget } from '../src/voiceInputs.ts'
+import { insertVoiceInputDraft, voiceInputTarget } from '../src/voiceInputs.ts'
+
+test('preserves multiple restored answers in utterance order without duplicating a delivery', () => {
+  let drafts = insertVoiceInputDraft([], { sequence: 2, text: 'B' })
+  drafts = insertVoiceInputDraft(drafts, { sequence: 1, text: 'A' })
+  drafts = insertVoiceInputDraft(drafts, { sequence: 2, text: 'B' })
+  assert.deepEqual(drafts.map((draft) => draft.text), ['A', 'B'])
+})
 
 test('captures the question at enqueue time, not when a message is sent', () => {
   const pending = new Map()

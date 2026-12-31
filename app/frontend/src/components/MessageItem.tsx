@@ -85,7 +85,7 @@ export function MessageItem({ item, onSchedule }: { item: Item; onSchedule?: (te
     case 'approval':
       return <ApprovalCard item={item} />
     case 'input':
-      return <UserInputCard key={item.voiceDraft?.sequence} item={item} />
+      return <UserInputCard item={item} />
     case 'note':
       return <p className="hint msg-note">{item.text}</p>
   }

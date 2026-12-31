@@ -1,3 +1,8 @@
+export function insertVoiceInputDraft<T extends { sequence: number }>(drafts: T[], message: T): T[] {
+  return [...drafts.filter((draft) => draft.sequence !== message.sequence), message]
+    .sort((a, b) => a.sequence - b.sequence)
+}
+
 export function voiceInputTarget(
   pending: Map<string, { turnId: string }>,
   turnId: string | null,

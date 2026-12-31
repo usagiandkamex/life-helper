@@ -9,6 +9,12 @@ test('restores utterances in order regardless of failure or stop order', () => {
   assert.equal(state.input, 'A\n\nB\n\nC\n\nexisting draft')
 })
 
+test('places a returned accepted utterance after an earlier failed one', () => {
+  let state = insertVoiceDraft('typed', undefined, { sequence: 1, text: 'A' })
+  state = insertVoiceDraft(state.input, state.block, { sequence: 2, text: 'B' })
+  assert.equal(state.input, 'A\n\nB\n\ntyped')
+})
+
 test('preserves surrounding edits and repeated utterances', () => {
   let state = insertVoiceDraft('draft', undefined, { sequence: 2, text: 'same' })
   state = insertVoiceDraft(`new\n\n${state.input}`, state.block, { sequence: 1, text: 'same' })
