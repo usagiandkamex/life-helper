@@ -6,9 +6,9 @@ const CUSTOM_ANSWER = '__custom__'
 
 export function UserInputCard({ item }: { item: UserInputItem }) {
   const [selection, setSelection] = useState<number | string>(
-    item.choices.length ? 0 : item.allowFreeform ? CUSTOM_ANSWER : '',
+    item.voiceDraft && item.allowFreeform ? CUSTOM_ANSWER : item.choices.length ? 0 : item.allowFreeform ? CUSTOM_ANSWER : '',
   )
-  const [customAnswer, setCustomAnswer] = useState('')
+  const [customAnswer, setCustomAnswer] = useState(item.voiceDraft?.text ?? '')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
   const isFreeform = !item.choices.length || selection === CUSTOM_ANSWER
