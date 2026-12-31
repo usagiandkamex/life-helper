@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError, formatDate, json } from '../api'
 import { quoteDraft } from '../automationRuns'
 import { insertVoiceDraft, type VoiceDraftBlock } from '../voiceDrafts'
+import { voiceChoiceIndex } from '../voiceChoices'
 import {
   applyEvent,
   applyWaitingEvent,
@@ -304,6 +305,9 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
   // The composer of a new conversation goes into the conversation just made, with the files still being read for it.
   const moveNewComposer = (id: string) => {
     composers.delete(NEW_CONVERSATION)
+    const block = voiceDraftBlocks.get(NEW_CONVERSATION)
+    if (block) voiceDraftBlocks.set(id, block)
+    voiceDraftBlocks.delete(NEW_CONVERSATION)
     composerKeyRef.current = id
     for (const [token, r] of pendingReads) if (r.key === NEW_CONVERSATION) pendingReads.set(token, { ...r, key: id })
   }
@@ -1135,14 +1139,7 @@ export function ChatPage({ onUnreadChange }: { onUnreadChange: (unread: number) 
     const pending = [...pendingVoiceInputsRef.current.entries()].find(([, request]) => request.turnId === turnIdRef.current)
     if (!pending) return false
     const [inputId, request] = pending
-    const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '')
-    const normalized = normalize(text)
-    let choiceIndex = request.choices.findIndex((choice) => normalize(choice) === normalized)
-    if (choiceIndex < 0) {
-      const ordinal = normalized.match(/^([1-9一二三四五六七八九])番(?:目)?$/)
-      const number = ordinal ? ('一二三四五六七八九'.indexOf(ordinal[1]) + 1 || Number(ordinal[1])) : 0
-      if (number > 0 && number <= request.choices.length) choiceIndex = number - 1
-    }
+    const choiceIndex = voiceChoiceIndex(text, request.choices)
     if (choiceIndex < 0 && !request.allowFreeform) {
       setError('選択肢をそのまま話すか、画面で回答を選んでください。')
       return false
